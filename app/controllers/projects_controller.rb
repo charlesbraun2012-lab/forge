@@ -1,6 +1,10 @@
 class ProjectsController < ApplicationController
+  CROP_BOUND = 10
+  MAX_COVER_IMAGE_BYTES = 10.megabytes
+  COVER_IMAGE_TYPES = %w[image/png image/jpeg image/webp].freeze
+
   allow_unauthenticated_access only: %i[show]
-  before_action :set_project, only: %i[show edit update destroy submit_for_review ai_check run_ai_check ai_check_status sync_journal set_devlog_mode link_repo set_journal_branch resubmit_pitch upload_cover_image export_devlogs add_kudo destroy_kudo]
+  before_action :set_project, only: %i[show edit update destroy submit_for_review confirm_macondo_tier ai_check run_ai_check ai_check_status sync_journal set_devlog_mode link_repo set_journal_branch resubmit_pitch upload_cover_image crop_cover_image export_devlogs add_kudo destroy_kudo]
 
   def show
     authorize @project
@@ -10,10 +14,12 @@ class ProjectsController < ApplicationController
     @og_image = @project.cover_image_url
     SyncJournalJob.sync_if_stale(@project) if @project.member?(current_user)
 
+    can_manage_lapse_links = current_user.present? && policy(@project).manage_lapse_links?
+
     render inertia: "Projects/Show", props: {
       project: serialize_project_detail(@project),
-      devlogs: @project.devlogs.includes(:user).map { |d| serialize_devlog(d) },
-      review_history: can_view_project_review?(@project) ? @project.review_history.map { |e| serialize_review_event(e) } : [],
+      devlogs: can_view_devlogs?(@project) ? @project.devlogs.includes(:user).map { |d| serialize_devlog(d) } : [],
+      review_history: serialize_review_history(@project),
       is_admin_view: policy(@project).update? && @project.user_id != current_user&.id,
       can: {
         update: policy(@project).update?,
@@ -22,11 +28,15 @@ class ProjectsController < ApplicationController
         give_kudos: current_user.present? && !@project.member?(current_user),
         create_devlog: current_user.present? && policy(@project).create_devlog?,
         manage_team: current_user.present? && policy(@project).manage_team?,
-        leave: current_user.present? && @project.member?(current_user) && @project.user_id != current_user.id
+        create_subproject: current_user.present? && policy(@project).create_subproject?,
+        leave: current_user.present? && @project.member?(current_user) && @project.user_id != current_user.id,
+        confirm_macondo_tier: current_user.present? && policy(@project).confirm_macondo_tier?,
+        view_rejected_devlogs: @project.rejected? && can_view_devlogs?(@project)
       },
       hackatime_enabled: HackatimeService.enabled?,
       pending_invites: policy(@project).manage_team? ? serialize_pending_invites(@project) : [],
-      kudos: @project.kudos.includes(:author).order(created_at: :desc).map { |k| serialize_project_kudo(k) }
+      kudos: @project.kudos.includes(:author).order(created_at: :desc).map { |k| serialize_project_kudo(k) },
+      orphaned_lapse_links: can_manage_lapse_links ? @project.orphaned_lapse_links.order(:created_at).map { |o| { id: o.id, title: o.title, lapse_url: o.lapse_url } } : []
     }
   end
 
@@ -34,16 +44,20 @@ class ProjectsController < ApplicationController
     @project = current_user.projects.build
     authorize @project
 
+    parent = parent_project_for_new
+
     case params[:tier]
     when "tier_1"
       render inertia: "Projects/AdvancedPitch", props: {}
     when "tier_2", "tier_3", "tier_4"
       render inertia: "Projects/Form", props: {
-        project: { name: "", subtitle: "", repo_link: "", tags: [], tier: params[:tier], uses_ai: false, ai_usage: "", hackatime_projects: [] },
-        title: "New Project",
+        project: { name: "", subtitle: "", repo_link: parent&.repo_link.to_s, tags: [], tier: params[:tier], parent_project_id: parent&.id, uses_ai: false, ai_usage: "", hackatime_projects: [] },
+        parent_project: parent && { id: parent.id, name: parent.name, tier: parent.tier },
+        title: parent ? "New Subproject" : "New Project",
         submit_url: projects_path,
         method: "post",
-        hackatime_enabled: HackatimeService.enabled?
+        hackatime_enabled: HackatimeService.enabled?,
+        macondo_enabled: MacondoService.enabled?
       }
     when Project::BUILD_REVIEW_TIER
       render inertia: "Projects/Form", props: {
@@ -52,29 +66,36 @@ class ProjectsController < ApplicationController
         submit_url: projects_path,
         method: "post",
         linkable_projects: linkable_projects_for(current_user),
-        hackatime_enabled: HackatimeService.enabled?
+        hackatime_enabled: HackatimeService.enabled?,
+        macondo_enabled: MacondoService.enabled?
       }
     else
       render inertia: "Projects/New", props: {
-        step: params[:path] == "project_review" ? "tiers" : "choose"
+        step: params[:path] == "project_review" || parent ? "tiers" : "choose",
+        parent_project: parent && { id: parent.id, name: parent.name, tier: parent.tier }
       }
     end
   end
 
   def create
+    macondo_project_id = (params.dig(:project, :macondo_project_id) || params[:macondo_project_id]).presence
+
     @project = current_user.projects.build(project_params)
+    @project.parent_project_id = params.dig(:project, :parent_project_id).presence
     @project.status = :draft
+    @project.devlog_mode = "website" if macondo_project_id
     if @project.tier == Project::BUILD_REVIEW_TIER
       @project.build_review = true
     end
     authorize @project
 
     if @project.save
-      audit!("project.created", target: @project, metadata: { tier: @project.tier, build_review: @project.build_review })
+      audit!("project.created", target: @project, metadata: { tier: @project.tier, build_review: @project.build_review, parent_project_id: @project.parent_project_id }.compact)
+      ImportMacondoDataJob.perform_now(@project.id, macondo_project_id) if macondo_project_id
       redirect_to @project, notice: @project.build_review? ? "Build review created as draft." : "Project created as draft."
     else
       fallback_tier = @project.build_review? ? Project::BUILD_REVIEW_TIER : @project.tier
-      redirect_back fallback_location: new_project_path(tier: fallback_tier), inertia: { errors: @project.errors.messages }
+      redirect_back fallback_location: new_project_path(tier: fallback_tier, parent_project_id: @project.parent_project_id), inertia: { errors: @project.errors.messages }
     end
   end
 
@@ -94,6 +115,8 @@ class ProjectsController < ApplicationController
         ai_usage: @project.ai_usage.to_s,
         hackatime_projects: @project.hackatime_projects
       },
+      parent_project: @project.parent_project && { id: @project.parent_project.id, name: @project.parent_project.name, tier: @project.parent_project.tier },
+      tier_editable: @project.tier_editable_by_owner?,
       title: "Edit Project",
       submit_url: project_path(@project),
       method: "patch",
@@ -103,6 +126,12 @@ class ProjectsController < ApplicationController
 
   def update
     authorize @project
+
+    new_tier = project_params[:tier]
+    if new_tier.present? && new_tier != @project.tier && !(@project.tier_editable_by_owner? && Project::TIERS.drop(1).include?(new_tier))
+      redirect_back fallback_location: edit_project_path(@project), inertia: { errors: { tier: [ "can only be changed between tiers 2–4 while the project is a draft or returned" ] } }
+      return
+    end
 
     if @project.update(project_params)
       audit!("project.updated", target: @project, metadata: { changed: project_params.keys, changes: audit_changes_for(@project) })
@@ -211,6 +240,45 @@ class ProjectsController < ApplicationController
     render json: { error: "Could not parse AI response" }, status: :unprocessable_entity
   end
 
+  def import_from_macondo
+    authorize Project
+
+    unless MacondoService.enabled?
+      render json: { error: "Macondo import isn't configured." }, status: :service_unavailable
+      return
+    end
+
+    project_id = MacondoService.parse_project_id(params[:url])
+    if project_id.blank?
+      render json: { error: "That doesn't look like a Macondo project link." }, status: :unprocessable_entity
+      return
+    end
+
+    data = MacondoService.get_project(project_id)
+    if data.nil?
+      render json: { error: "Couldn't find that Macondo project." }, status: :not_found
+      return
+    end
+
+    unless MacondoService.owned_by?(data, current_user)
+      render json: { error: "This Macondo project isn't owned by your account." }, status: :forbidden
+      return
+    end
+
+    if MacondoService.shipped?(data)
+      render json: { error: "This project has already been shipped on Macondo and can't be imported." }, status: :unprocessable_entity
+      return
+    end
+
+    render json: {
+      name: data["name"],
+      description: data["description"],
+      repo_link: data["repository_url"],
+      hackatime_projects: Array(data["hackatime_projects"]),
+      macondo_project_id: project_id
+    }
+  end
+
   def add_kudo
     authorize @project, :show?
 
@@ -251,21 +319,29 @@ class ProjectsController < ApplicationController
       return
     end
 
-    if params[:clear] == "true"
-      @project.devlogs.delete_all
-    end
-
-    SyncJournalJob.perform_now(@project.id)
+    result = SyncJournalJob.perform_now(@project.id, clear: params[:clear] == "true")
     audit!("project.journal_synced", target: @project)
-    redirect_to @project, notice: "Journal synced."
+
+    case result
+    when :invalid_repo
+      redirect_to @project, alert: "That repo link doesn't look like a GitHub, GitLab, or Codeberg URL."
+    when :fetch_failed
+      redirect_to @project, alert: "Couldn't find a JOURNAL.md in that repo. Check the repo link and branch."
+    else
+      redirect_to @project, notice: "Journal synced."
+    end
   end
 
   def export_devlogs
     authorize @project, :update?
 
     entries = @project.devlogs.order(id: :asc)
-    md = +"# #{@project.name}\n\n"
-    md << "#{@project.subtitle}\n\n" if @project.subtitle.present?
+    md = +"---\n"
+    md << "title: #{@project.name.to_json}\n"
+    md << "author: #{@project.user.display_name.to_json}\n"
+    md << "description: #{@project.subtitle.to_json}\n" if @project.subtitle.present?
+    md << "created_at: #{@project.created_at.strftime('%Y-%m-%d').to_json}\n"
+    md << "---\n\n"
 
     entries.each do |entry|
       md << "# #{entry.created_at.strftime('%Y-%m-%d')}: #{entry.title}\n\n"
@@ -273,7 +349,7 @@ class ProjectsController < ApplicationController
       md << "#{entry.content}\n\n"
     end
 
-    send_data md, filename: "#{@project.name.parameterize}-journal.md", type: "text/markdown"
+    send_data md, filename: "JOURNAL.md", type: "text/markdown"
   end
 
   def set_devlog_mode
@@ -353,6 +429,21 @@ class ProjectsController < ApplicationController
     redirect_to @project, notice: "Project submitted for review."
   end
 
+  def confirm_macondo_tier
+    authorize @project
+
+    tier = params[:tier].to_s
+    unless @project.macondo_selectable_tiers.include?(tier)
+      redirect_to @project, alert: "That tier isn't available for this project."
+      return
+    end
+
+    previous_tier = @project.tier
+    @project.update!(tier: tier, macondo_tier_confirmed_at: Time.current)
+    audit!("project.macondo_tier_confirmed", target: @project, metadata: { tier: tier, previous_tier: previous_tier, macondo_tier: @project.macondo_tier })
+    redirect_to @project, notice: "Thanks! Your tier is confirmed."
+  end
+
   def resubmit_pitch
     authorize @project, :update?
 
@@ -382,9 +473,39 @@ class ProjectsController < ApplicationController
       return
     end
 
+    unless Marcel::MimeType.for(file.to_io, name: file.original_filename).in?(COVER_IMAGE_TYPES)
+      redirect_to @project, alert: "Cover image must be a PNG, JPEG or WebP image."
+      return
+    end
+
+    if file.size > MAX_COVER_IMAGE_BYTES
+      redirect_to @project, alert: "Cover image must be #{MAX_COVER_IMAGE_BYTES / 1.megabyte} MB or smaller."
+      return
+    end
+
     @project.cover_image.attach(file)
-    @project.update!(cover_image_url: nil)
-    redirect_to @project, notice: "Cover image uploaded. Processing..."
+    UploadCoverImageJob.perform_now(@project.id)
+    redirect_to @project, notice: "Cover image uploaded."
+  end
+
+  def crop_cover_image
+    authorize @project, :update?
+
+    if @project.cover_image_url.blank?
+      redirect_to @project, alert: "There's no cover image to crop."
+      return
+    end
+
+    permitted = params.require(:crop).permit(:x, :y, :width, :height)
+    crop = %w[x y width height].index_with { |key| permitted[key].to_f }
+
+    if crop["width"] <= 0 || crop["height"] <= 0 || crop.values.any? { |v| v.abs > CROP_BOUND }
+      redirect_to @project, alert: "Invalid crop region."
+      return
+    end
+
+    CropCoverImageJob.perform_later(@project.id, crop)
+    redirect_to @project, notice: "Cropping your cover image..."
   end
 
   def ai_check
@@ -438,7 +559,17 @@ class ProjectsController < ApplicationController
   end
 
   def project_params
-    params.expect(project: [ :name, :subtitle, :repo_link, :tier, :devlog_mode, :linked_project_id, :uses_ai, :ai_usage, tags: [], hackatime_projects: [] ])
+    fields = [ :name, :subtitle, :repo_link, :tier, :devlog_mode, :uses_ai, :ai_usage, tags: [], hackatime_projects: [] ]
+    fields.unshift(:linked_project_id) if action_name == "create"
+    params.expect(project: fields)
+  end
+
+  def parent_project_for_new
+    return nil if params[:parent_project_id].blank?
+
+    parent = current_user.projects.kept.find(params[:parent_project_id])
+    authorize parent, :create_subproject?
+    parent
   end
 
   def linkable_projects_for(user)
@@ -463,6 +594,7 @@ class ProjectsController < ApplicationController
       tags: project.tags,
       repo_link: project.repo_link,
       journal_branch: project.journal_branch,
+      journal_parse_failed: project.journal_parse_failed,
       status: project.status,
       devlog_mode: project.devlog_mode,
       uses_ai: project.uses_ai,
@@ -472,12 +604,21 @@ class ProjectsController < ApplicationController
       tier: project.tier,
       coin_rate: project.coin_rate,
       payout: can_view_private_project_data ? serialize_payout(project) : nil,
+      stowed_subproject_coins: can_view_private_project_data ? stowed_subproject_coins(project) : nil,
       from_slack: project.slack_message_ts.present?,
+      macondo_import: project.imported_from_macondo? ? {
+        url: project.macondo_url,
+        tier: project.macondo_tier,
+        confirmed: project.macondo_tier_confirmed?,
+        selectable_tiers: project.macondo_selectable_tiers
+      } : nil,
       cover_image_url: project.cover_image_url,
       built_at: project.built_at&.strftime("%b %d, %Y"),
       build_proof_url: project.build_proof_url,
       build_review: project.build_review,
       linked_project: project.linked_project ? { id: project.linked_project.id, name: project.linked_project.name } : nil,
+      parent_project: project.parent_project && policy(project.parent_project).show? ? { id: project.parent_project.id, name: project.parent_project.name, coin_rate: project.parent_project.coin_rate, approved: project.parent_project.approved? } : nil,
+      subprojects: project.subprojects.kept.order(:created_at).select { |sub| policy(sub).show? }.map { |sub| { id: sub.id, name: sub.name, tier: sub.tier, status: sub.status } },
       airtable_sent: can_view_private_project_data && project.airtable_sent?,
       user_id: project.user_id,
       user_display_name: project.user.display_name,
@@ -505,6 +646,10 @@ class ProjectsController < ApplicationController
     current_user.present? && (project.member?(current_user) || current_user.staff?)
   end
 
+  def can_view_devlogs?(project)
+    !project.rejected? || can_view_project_review?(project)
+  end
+
   def serialize_payout(project)
     return nil unless project.approved?
 
@@ -530,10 +675,32 @@ class ProjectsController < ApplicationController
     end
   end
 
+  # Top-ups the viewer is still owed from this project's subprojects: estimated
+  # from logged hours until a subproject is approved, then from their share.
+  def stowed_subproject_coins(project)
+    subprojects = project.subprojects.kept.where.not(status: :rejected).includes(:devlogs, :project_payouts).to_a
+    stowed = subprojects.filter_map do |sub|
+      next if sub.coin_rate <= 0 || project.coin_rate <= sub.coin_rate
+      next if project.approved? && sub.approved?
+
+      base = if sub.approved? && sub.project_payouts.any?
+        sub.project_payouts.find { |p| p.user_id == current_user.id }&.coins.to_f
+      elsif sub.approved?
+        sub.user_id == current_user.id ? sub.coins_earned : 0.0
+      else
+        sub.devlog_hours.to_f * sub.coin_rate
+      end
+      base * ((project.coin_rate / sub.coin_rate) - 1)
+    end
+    return nil if stowed.sum.zero?
+
+    { coins: stowed.sum.round(2), count: stowed.size }
+  end
+
   def serialize_members(project)
-    owner = { id: project.user_id, display_name: project.user.display_name, avatar: project.user.avatar, is_owner: true, collaborator_id: nil }
+    owner = { id: project.user_id, display_name: project.user.display_name, avatar: project.user.avatar, is_owner: true, collaborator_id: nil, hackatime_projects: project.hackatime_projects }
     collaborators = project.project_collaborators.includes(:user).map do |pc|
-      { id: pc.user_id, display_name: pc.user.display_name, avatar: pc.user.avatar, is_owner: false, collaborator_id: pc.id }
+      { id: pc.user_id, display_name: pc.user.display_name, avatar: pc.user.avatar, is_owner: false, collaborator_id: pc.id, hackatime_projects: pc.hackatime_projects }
     end
     [ owner ] + collaborators
   end
@@ -557,13 +724,14 @@ class ProjectsController < ApplicationController
       content: devlog.content,
       time_spent: devlog.time_spent,
       time_hours: devlog.time_hours&.to_f,
-      lapse_url: devlog.lapse_url,
+      lapse_urls: policy(devlog).view_lapse_url? ? devlog.lapse_urls : [],
       created_at: devlog.created_at.strftime("%B %d, %Y"),
       user_id: devlog.user_id,
       user_display_name: devlog.user.display_name,
       user_avatar: devlog.user.avatar,
       can_edit: current_user.present? && policy(devlog).update?,
       meets_requirements: devlog.meets_submission_requirements?,
+      content_lost: devlog.content_lost,
       validation: {
         content_length: details[:content_length],
         min_content_length: details[:min_content_length],
@@ -574,13 +742,22 @@ class ProjectsController < ApplicationController
     }
   end
 
-  def serialize_review_event(event)
+  def serialize_review_history(project)
+    return [] unless can_view_project_review?(project)
+
+    events = project.review_history.to_a
+    checkpoint_urls = project.checkpoint_urls_for(events)
+    events.map { |e| serialize_review_event(e, slack_url: checkpoint_urls[e.id]) }
+  end
+
+  def serialize_review_event(event, slack_url: nil)
     meta = event.metadata || {}
     {
       id: event.id,
       action: event.action,
       stage: meta["stage"],
       feedback: meta["feedback"].presence,
+      slack_url: slack_url,
       reviewer_display_name: event.actor&.display_name,
       reviewer_avatar: event.actor&.avatar,
       target_type: event.target_type,

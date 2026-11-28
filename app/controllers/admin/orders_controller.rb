@@ -1,6 +1,6 @@
 class Admin::OrdersController < Admin::ApplicationController
   before_action :require_orders_permission!
-  before_action :set_order, only: [ :show, :approve, :reject, :fulfill, :reassign ]
+  before_action :set_order, only: [ :show, :approve, :reject, :fulfill, :create_grant, :reassign, :shipping_screenshot ]
 
   def index
     scope = Order.includes(:user, :project, :shop_item, :reviewer, :assigned_to).order(created_at: :desc)
@@ -12,6 +12,16 @@ class Admin::OrdersController < Admin::ApplicationController
     scope = scope.where(kind: params[:kind]) if params[:kind].present?
     scope = scope.where(region: params[:region]) if params[:region].present?
     scope = scope.where(assigned_to_id: current_user.id) if params[:assigned_to] == "me"
+
+    scope = scope.where(shop_item_id: params[:shop_item_id]) if params[:shop_item_id].present?
+
+    search_term = params[:search].to_s.strip
+    if search_term.present?
+      scope = scope
+        .where("users.display_name ILIKE :term OR orders.hcb_grant_link ILIKE :term", term: "%#{search_term}%")
+        .references(:user)
+    end
+
     @pagy, @orders = pagy(scope, limit: 50)
 
     render inertia: "Admin/Orders/Index", props: {
@@ -21,7 +31,9 @@ class Admin::OrdersController < Admin::ApplicationController
         status: params.key?(:status) ? params[:status].to_s : "pending",
         kind: params[:kind].to_s,
         region: params[:region].to_s,
-        assigned_to: params[:assigned_to].to_s
+        assigned_to: params[:assigned_to].to_s,
+        shop_item_id: params[:shop_item_id].to_s,
+        search: search_term
       },
       counts: {
         all: Order.count,
@@ -31,7 +43,8 @@ class Admin::OrdersController < Admin::ApplicationController
         rejected: Order.rejected.count
       },
       regions: HasRegion::REGIONS,
-      fulfillment_users: fulfillment_users_list
+      fulfillment_users: fulfillment_users_list,
+      shop_items: ShopItem.order(:name).pluck(:id, :name).map { |id, name| { id: id, name: name } }
     }
   end
 
@@ -41,7 +54,8 @@ class Admin::OrdersController < Admin::ApplicationController
       warnings: build_warnings(@order),
       regions: HasRegion::REGIONS,
       fulfillment_users: fulfillment_users_list,
-      previous_grants: previous_grants(@order)
+      previous_grants: previous_grants(@order),
+      hcb_connected: HcbService.connected?
     }
   end
 
@@ -64,25 +78,103 @@ class Admin::OrdersController < Admin::ApplicationController
     @order.update!(status: :rejected, reviewer: current_user, reviewed_at: Time.current, review_notes: notes)
     audit!("order.rejected", target: @order, label: @order.kind_label, metadata: { reason: notes, coin_cost: @order.coin_cost.to_f })
     FulfillmentNotifyJob.perform_later(@order.id)
+    OrderDmJob.perform_later(@order.id)
     redirect_to admin_order_path(@order), notice: "Order rejected. Coins refunded to user."
   end
 
   def fulfill
-    grant_link = params[:hcb_grant_link].to_s.strip
-    if grant_link.blank?
-      redirect_to admin_order_path(@order), alert: "Paste the HCB grant link before marking fulfilled."
+    method = @order.shop_item? ? params[:fulfillment_method].to_s.presence || "grant" : "grant"
+
+    case method
+    when "physical_product"
+      screenshot = params[:shipping_screenshot]
+      unless screenshot.respond_to?(:read)
+        redirect_to admin_order_path(@order), alert: "Attach a shipping screenshot before marking fulfilled."
+        return
+      end
+
+      @order.shipping_screenshot.attach(screenshot)
+      unless Order::ALLOWED_SCREENSHOT_CONTENT_TYPES.include?(@order.shipping_screenshot.content_type)
+        @order.shipping_screenshot.purge
+        redirect_to admin_order_path(@order), alert: "Unsupported file type. Upload a PNG, JPEG, GIF, WEBP, BMP, TIFF, HEIC, or AVIF image."
+        return
+      end
+
+      @order.update!(
+        status: :fulfilled,
+        fulfillment_method: "physical_product",
+        hcb_grant_link: nil,
+        fulfilled_at: Time.current,
+        reviewer: @order.reviewer || current_user
+      )
+      audit!("order.fulfilled", target: @order, label: @order.kind_label, metadata: { fulfillment_method: "physical_product" })
+    else
+      grant_link = params[:hcb_grant_link].to_s.strip
+      if grant_link.blank?
+        redirect_to admin_order_path(@order), alert: "Paste the HCB grant link before marking fulfilled."
+        return
+      end
+
+      @order.update!(
+        status: :fulfilled,
+        fulfillment_method: @order.shop_item? ? "grant" : nil,
+        hcb_grant_link: grant_link,
+        fulfilled_at: Time.current,
+        reviewer: @order.reviewer || current_user
+      )
+      audit!("order.fulfilled", target: @order, label: @order.kind_label, metadata: { hcb_grant_link: grant_link })
+    end
+
+    FulfillmentNotifyJob.perform_later(@order.id)
+    OrderDmJob.perform_later(@order.id)
+    redirect_to admin_order_path(@order), notice: "Order marked fulfilled."
+  end
+
+  def create_grant
+    grant = nil
+    @order.with_lock do
+      next unless @order.approved?
+
+      grant = HcbService.create_card_grant!(@order)
+      @order.update!(
+        status: :fulfilled,
+        fulfillment_method: @order.shop_item? ? "grant" : nil,
+        hcb_grant_link: grant[:link],
+        fulfilled_at: Time.current,
+        reviewer: @order.reviewer || current_user
+      )
+    end
+
+    if grant.nil?
+      redirect_to admin_order_path(@order), alert: "Only approved orders can be fulfilled."
       return
     end
 
-    @order.update!(
-      status: :fulfilled,
-      hcb_grant_link: grant_link,
-      fulfilled_at: Time.current,
-      reviewer: @order.reviewer || current_user
-    )
-    audit!("order.fulfilled", target: @order, label: @order.kind_label, metadata: { hcb_grant_link: grant_link })
+    audit!("order.fulfilled", target: @order, label: @order.kind_label, metadata: {
+      hcb_grant_link: grant[:link],
+      hcb_card_grant_id: grant[:id],
+      amount_cents: grant[:amount_cents],
+      via: "hcb_api"
+    })
     FulfillmentNotifyJob.perform_later(@order.id)
-    redirect_to admin_order_path(@order), notice: "Order marked fulfilled."
+    OrderDmJob.perform_later(@order.id)
+    redirect_to admin_order_path(@order), notice: "HCB grant created and order marked fulfilled."
+  rescue HcbService::Error => e
+    redirect_to admin_order_path(@order), alert: e.message
+  rescue StandardError
+    Rails.logger.error("HCB grant #{grant[:link]} was created for order ##{@order.id} but the order could not be updated") if grant
+    raise
+  end
+
+  def shipping_screenshot
+    blob = @order.shipping_screenshot
+    unless blob.attached?
+      redirect_to admin_order_path(@order), alert: "No shipping screenshot on file."
+      return
+    end
+
+    disposition = Order::ALLOWED_SCREENSHOT_CONTENT_TYPES.include?(blob.content_type) ? "inline" : "attachment"
+    send_data blob.download, type: blob.content_type, disposition: disposition, filename: blob.filename.to_s
   end
 
   def reassign
@@ -145,8 +237,12 @@ class Admin::OrdersController < Admin::ApplicationController
       description: order.description,
       review_notes: order.review_notes,
       hcb_grant_link: order.hcb_grant_link,
+      fulfillment_method: order.fulfillment_method,
+      shipping_screenshot_url: shipping_screenshot_url(order),
       internal_order_link: order.shop_item&.internal_order_link,
       internal_price_usd: order.shop_item&.internal_price_usd&.to_f,
+      grant_purpose: order.grant_purpose,
+      grant_description: order.grant_description,
       user_id: order.user_id,
       user_display_name: order.user.display_name,
       user_avatar: order.user.avatar,
@@ -168,6 +264,12 @@ class Admin::OrdersController < Admin::ApplicationController
     }
   end
 
+  def shipping_screenshot_url(order)
+    return nil unless order.shipping_screenshot.attached?
+
+    shipping_screenshot_admin_order_path(order)
+  end
+
   def shipping_address(order)
     return nil unless order.shop_item?
 
@@ -175,6 +277,7 @@ class Admin::OrdersController < Admin::ApplicationController
     return nil if user.address_line1.blank?
 
     {
+      recipient_name: [ user.first_name, user.last_name ].compact_blank.join(" ").presence || user.display_name,
       address_line1: user.address_line1,
       address_line2: user.address_line2,
       city: user.city,

@@ -10,11 +10,31 @@ class SyncJournalJobTest < ActiveSupport::TestCase
     @today = @user.today_in_zone
   end
 
-  def run_job(journal, commit_date: nil)
+  def run_job(journal, commit_date: nil, clear: false)
     job = SyncJournalJob.new
     job.define_singleton_method(:fetch_journal) { |_parsed, _branch| journal }
     job.define_singleton_method(:journal_commit_date) { |_parsed, _branch, _today, _zone| commit_date }
-    job.perform(@project.id)
+    job.perform(@project.id, clear: clear)
+  end
+
+  test "a journal with no entry headings creates no devlogs" do
+    run_job(<<~MD, commit_date: @today)
+      ---
+      title: "Hackpad"
+      author: "Amy"
+      description: "A fairly basic macropad held togther with hopes and dreams"
+      created_at: "2026-09-05"
+      ---
+    MD
+
+    assert_equal 0, @project.devlogs.count
+  end
+
+  test "an empty journal creates no devlogs" do
+    run_job("", commit_date: @today)
+    run_job("   \n\n", commit_date: @today)
+
+    assert_equal 0, @project.devlogs.count
   end
 
   test "an undated entry is credited to the day JOURNAL.md was last pushed" do
@@ -119,6 +139,50 @@ class SyncJournalJobTest < ActiveSupport::TestCase
     run_job("# Wiring\n\n**Total time spent: 2h**\n", commit_date: @today)
 
     assert_not_nil @project.reload.journal_synced_at
+  end
+
+  test "a normal resync never touches an existing lapse_urls" do
+    run_job("# Wiring\n\n**Total time spent: 30m**\n", commit_date: @today)
+    devlog = Devlog.find_by(project: @project, title: "Wiring")
+    devlog.update!(lapse_urls: [ "https://lapse.hackclub.com/timelapse/abc" ])
+
+    run_job("# Wiring\n\n**Total time spent: 2h**\n", commit_date: @today)
+
+    assert_equal [ "https://lapse.hackclub.com/timelapse/abc" ], devlog.reload.lapse_urls
+  end
+
+  test "a normal resync moves a lapse_url into an orphaned link when its title disappears" do
+    run_job("# Wiring\n\n**Total time spent: 30m**\n", commit_date: @today)
+    devlog = Devlog.find_by(project: @project, title: "Wiring")
+    devlog.update!(lapse_urls: [ "https://lapse.hackclub.com/timelapse/abc" ])
+
+    run_job("# Soldering\n\n**Total time spent: 1h**\n", commit_date: @today)
+
+    assert_empty devlog.reload.lapse_urls
+    link = @project.orphaned_lapse_links.find_by(title: "Wiring")
+    assert_equal "https://lapse.hackclub.com/timelapse/abc", link.lapse_url
+  end
+
+  test "a clear resync restores a lapse_url when the title still exists" do
+    run_job("# Wiring\n\n**Total time spent: 30m**\n", commit_date: @today)
+    Devlog.find_by(project: @project, title: "Wiring").update!(lapse_urls: [ "https://lapse.hackclub.com/timelapse/abc" ])
+
+    run_job("# Wiring\n\n**Total time spent: 2h**\n", commit_date: @today, clear: true)
+
+    devlog = Devlog.find_by(project: @project, title: "Wiring")
+    assert_equal [ "https://lapse.hackclub.com/timelapse/abc" ], devlog.lapse_urls
+    assert_equal 0, @project.orphaned_lapse_links.count
+  end
+
+  test "a clear resync preserves a vanished title's lapse_url as an orphaned link instead of losing it" do
+    run_job("# Wiring\n\n**Total time spent: 30m**\n", commit_date: @today)
+    Devlog.find_by(project: @project, title: "Wiring").update!(lapse_urls: [ "https://lapse.hackclub.com/timelapse/abc" ])
+
+    run_job("# Soldering\n\n**Total time spent: 1h**\n", commit_date: @today, clear: true)
+
+    assert_nil Devlog.find_by(project: @project, title: "Wiring")
+    link = @project.orphaned_lapse_links.find_by(title: "Wiring")
+    assert_equal "https://lapse.hackclub.com/timelapse/abc", link.lapse_url
   end
 
   test "sync_if_stale skips a project synced within the auto-sync interval" do

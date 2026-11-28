@@ -27,7 +27,7 @@ class JustificationTemplate
     The final reviewer was asked to justify why this ship meets the standards of the Unified DB:
 
     %{review_justification}
-    %{additional_justification}
+    %{additional_justification}%{duplicate_note}%{subproject_note}
     !! To inspect the full review for this ship, including timelapses & journals, see: %{forge_admin_link}
 
     For any questions, please reach out to aarav@hackclub.com.
@@ -54,7 +54,9 @@ class JustificationTemplate
     deflation = (claimed_hours.to_f - approved_hours.to_f).round(1)
     deflation = 0 if deflation.negative?
     deflation_reason = fields[:deflation_reason].to_s.strip
-    deflation_suffix = deflation > 0 && deflation_reason.present? ? " — reason: #{deflation_reason}" : ""
+    # Per-entry reasons arrive newline-separated, so they render as a list under
+    # the total rather than one unreadable run-on line.
+    deflation_suffix = deflation > 0 && deflation_reason.present? ? ":\n#{deflation_reason}" : ""
 
     format(
       TEMPLATE,
@@ -74,6 +76,8 @@ class JustificationTemplate
       deflation_reason: deflation_suffix,
       review_justification: fields[:assessment].to_s.strip.presence || "(no justification provided)",
       additional_justification: additional_justification(fields),
+      duplicate_note: duplicate_note(fields),
+      subproject_note: subproject_note(project),
       forge_admin_link: forge_admin_link
     )
   end
@@ -85,6 +89,38 @@ class JustificationTemplate
     "\nAdditional justification:\n#{text}\n"
   end
 
+  # Duplicate code URLs are the most-fined thing across every program, and the
+  # fines consistently ask for the same thing: "if it's an update please justify
+  # it". When a reviewer approves over a duplicate match, their reasoning goes
+  # into the record rather than staying in Forge.
+  def self.duplicate_note(fields)
+    text = fields[:duplicate_acknowledgement].to_s.strip
+    return "" if text.blank?
+
+    "\nThis repository already appears in the Unified Database. The reviewer addressed it as follows:\n#{text}\n"
+  end
+
+  # Subprojects are their own Forge projects, often in the parent's repo, so
+  # the whole family is listed with its current state and any shared Code URL
+  # is called out rather than reading as a double-dip.
+  def self.subproject_note(project)
+    family = project.subproject_family.to_a
+    return "" if family.empty?
+
+    relation = if project.subproject?
+      "This is a subproject of #{project.parent_project.name}, reviewed and paid as its own Forge project."
+    else
+      "This project has subprojects that are reviewed and paid as their own Forge projects."
+    end
+    lines = family.map do |other|
+      role = other.id == project.parent_project_id ? "parent project" : "subproject"
+      shared = project.shares_repo_with?(other) ? ", shares this repository" : ""
+      "- #{other.name} (#{role}, #{other.tier.humanize}, currently #{other.status.humanize.downcase}#{shared}): #{admin_project_url(other)}"
+    end
+
+    "\n#{relation} Related projects:\n#{lines.join("\n")}\nEach Forge project is approved only on its own journal entries, so no hours are counted twice.\n"
+  end
+
   def self.supporting_evidence(project, fields)
     count = project.devlogs.count
     lines = [
@@ -92,7 +128,7 @@ class JustificationTemplate
       "- Public project page: #{public_project_url(project)}",
       "- Devlogs: #{count} #{count == 1 ? 'entry' : 'entries'}"
     ]
-    lapse_urls = project.devlogs.map(&:lapse_url).map(&:presence).compact.uniq
+    lapse_urls = project.devlogs.flat_map(&:lapse_urls).uniq
     lines << "- Timelapse links: #{lapse_urls.join(', ')}" if lapse_urls.any?
     fields[:evidence].to_s.split("\n").map(&:strip).reject(&:blank?).each { |line| lines << "- #{line}" }
     lines.join("\n")

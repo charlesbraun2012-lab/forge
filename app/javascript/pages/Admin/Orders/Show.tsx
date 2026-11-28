@@ -1,6 +1,18 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Head, Link, router } from '@inertiajs/react'
-import { ArrowLeft, AlertTriangle, Info, Check, X, CheckCircle2, ExternalLink, Search } from 'lucide-react'
+import {
+  ArrowLeft,
+  AlertTriangle,
+  Info,
+  Check,
+  Copy,
+  X,
+  CheckCircle2,
+  ExternalLink,
+  Search,
+  Image as ImageIcon,
+  Zap,
+} from 'lucide-react'
 import { Badge } from '@/components/admin/ui/badge'
 import { Button } from '@/components/admin/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/admin/ui/card'
@@ -9,7 +21,7 @@ import { Input } from '@/components/admin/ui/input'
 
 interface OrderDetail {
   id: number
-  kind: 'direct_grant' | 'shop_item'
+  kind: 'direct_grant' | 'shop_item' | 'supercon_ticket' | 'flight_reimbursement'
   kind_label: string
   status: 'pending' | 'approved' | 'fulfilled' | 'rejected'
   quantity: number
@@ -18,8 +30,12 @@ interface OrderDetail {
   description: string | null
   review_notes: string | null
   hcb_grant_link: string | null
+  fulfillment_method: 'grant' | 'physical_product' | null
+  shipping_screenshot_url: string | null
   internal_order_link: string | null
   internal_price_usd: number | null
+  grant_purpose: string | null
+  grant_description: string | null
   user_id: number
   user_display_name: string
   user_avatar: string
@@ -41,6 +57,7 @@ interface OrderDetail {
 }
 
 interface ShippingAddress {
+  recipient_name: string
   address_line1: string
   address_line2: string | null
   city: string | null
@@ -64,6 +81,33 @@ interface PreviousGrant {
   fulfilled_at: string | null
 }
 
+function CopyField({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false)
+
+  return (
+    <div className="flex items-start gap-2 rounded-md bg-muted p-2">
+      <div className="min-w-0 flex-1">
+        <p className="text-xs text-muted-foreground uppercase tracking-wide">{label}</p>
+        <p className="text-sm whitespace-pre-wrap break-words">{value}</p>
+      </div>
+      <Button
+        size="sm"
+        title={`Copy ${label.toLowerCase()}`}
+        type="button"
+        variant="ghost"
+        onClick={() =>
+          navigator.clipboard.writeText(value).then(() => {
+            setCopied(true)
+            setTimeout(() => setCopied(false), 1500)
+          })
+        }
+      >
+        {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
+      </Button>
+    </div>
+  )
+}
+
 function statusBadge(status: OrderDetail['status']) {
   switch (status) {
     case 'approved':
@@ -83,16 +127,33 @@ export default function AdminOrdersShow({
   regions,
   fulfillment_users,
   previous_grants,
+  hcb_connected,
 }: {
   order: OrderDetail
   warnings: Warning[]
   regions: Record<string, string>
   fulfillment_users: { id: number; display_name: string }[]
   previous_grants: PreviousGrant[]
+  hcb_connected: boolean
 }) {
   const [reviewNotes, setReviewNotes] = useState('')
   const [grantLink, setGrantLink] = useState('')
+  const [creatingGrant, setCreatingGrant] = useState(false)
   const [grantSearch, setGrantSearch] = useState('')
+  const [fulfillmentMethod, setFulfillmentMethod] = useState<'grant' | 'physical_product'>('grant')
+  const [shippingScreenshot, setShippingScreenshot] = useState<File | null>(null)
+  const [screenshotPreviewUrl, setScreenshotPreviewUrl] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const [fulfilling, setFulfilling] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  function pickShippingScreenshot(file: File | null) {
+    setShippingScreenshot(file)
+    setScreenshotPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev)
+      return file ? URL.createObjectURL(file) : null
+    })
+  }
 
   const filteredGrants = previous_grants.filter((g) => {
     const query = grantSearch.trim().toLowerCase()
@@ -103,13 +164,15 @@ export default function AdminOrdersShow({
   })
 
   const grantAmountUsd =
-    order.kind === 'direct_grant'
+    order.kind !== 'shop_item'
       ? order.amount_usd
       : order.internal_price_usd != null
         ? order.internal_price_usd * order.quantity
         : null
   const hcbGrantParams = new URLSearchParams({ email: order.user_email })
   if (grantAmountUsd != null) hcbGrantParams.set('amount_cents', String(Math.round(grantAmountUsd * 100)))
+  if (order.grant_purpose) hcbGrantParams.set('purpose', order.grant_purpose)
+  if (order.grant_description) hcbGrantParams.set('instructions', order.grant_description)
   const hcbGrantUrl = `https://hcb.hackclub.com/forge/card-grants/new?${hcbGrantParams.toString()}`
 
   function approve() {
@@ -126,11 +189,51 @@ export default function AdminOrdersShow({
   }
 
   function fulfill() {
+    const method = order.kind === 'shop_item' ? fulfillmentMethod : 'grant'
+
+    if (method === 'physical_product') {
+      if (!shippingScreenshot) {
+        alert('Attach a shipping screenshot first.')
+        return
+      }
+      const formData = new FormData()
+      formData.append('fulfillment_method', 'physical_product')
+      formData.append('shipping_screenshot', shippingScreenshot)
+      const csrfToken = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content
+      setFulfilling(true)
+      fetch(`/admin/orders/${order.id}/fulfill`, {
+        method: 'POST',
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
+        body: formData,
+      })
+        .then(() => router.reload())
+        .finally(() => setFulfilling(false))
+      return
+    }
+
     if (!grantLink.trim()) {
       alert('Paste the HCB grant link first.')
       return
     }
-    router.post(`/admin/orders/${order.id}/fulfill`, { hcb_grant_link: grantLink })
+    router.post(`/admin/orders/${order.id}/fulfill`, { fulfillment_method: 'grant', hcb_grant_link: grantLink })
+  }
+
+  function createGrant() {
+    if (grantAmountUsd == null) return
+    if (
+      !confirm(
+        `Send a $${grantAmountUsd.toFixed(2)} HCB card grant to ${order.user_email}? This moves real money and marks the order fulfilled.`,
+      )
+    )
+      return
+    router.post(
+      `/admin/orders/${order.id}/create_grant`,
+      {},
+      {
+        onStart: () => setCreatingGrant(true),
+        onFinish: () => setCreatingGrant(false),
+      },
+    )
   }
 
   return (
@@ -277,6 +380,7 @@ export default function AdminOrdersShow({
             <CardContent>
               {order.shipping_address ? (
                 <div className="text-sm space-y-0.5">
+                  <p className="font-medium">{order.shipping_address.recipient_name}</p>
                   <p>{order.shipping_address.address_line1}</p>
                   {order.shipping_address.address_line2 && <p>{order.shipping_address.address_line2}</p>}
                   <p>
@@ -436,22 +540,121 @@ export default function AdminOrdersShow({
               <CardTitle>Mark fulfilled</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              <p className="text-sm text-muted-foreground">
-                Open HCB with the amount and recipient prefilled, create the grant, then paste the link back here.
-              </p>
-              <Button asChild variant="outline">
-                <a href={hcbGrantUrl} target="_blank" rel="noopener noreferrer">
-                  <ExternalLink className="size-4" />
-                  Create HCB grant (prefilled)
-                </a>
-              </Button>
-              <Input
-                type="url"
-                value={grantLink}
-                onChange={(e) => setGrantLink(e.target.value)}
-                placeholder="https://hcb.hackclub.com/..."
-              />
-              <Button onClick={fulfill}>
+              {order.kind === 'shop_item' && (
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    variant={fulfillmentMethod === 'grant' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setFulfillmentMethod('grant')}
+                  >
+                    HCB grant
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={fulfillmentMethod === 'physical_product' ? 'default' : 'outline'}
+                    size="sm"
+                    onClick={() => setFulfillmentMethod('physical_product')}
+                  >
+                    Physical product shipped
+                  </Button>
+                </div>
+              )}
+
+              {fulfillmentMethod === 'grant' ? (
+                <>
+                  {hcb_connected && grantAmountUsd != null ? (
+                    <div className="rounded-md border border-primary/40 bg-primary/5 p-3 space-y-2">
+                      <p className="text-sm">
+                        Forge can create this grant for you: <strong>${grantAmountUsd.toFixed(2)}</strong> to{' '}
+                        <span className="font-mono">{order.user_email}</span>. The order is marked fulfilled as soon as
+                        HCB confirms the grant.
+                      </p>
+                      <Button onClick={createGrant} disabled={creatingGrant}>
+                        <Zap className="size-4" />
+                        {creatingGrant ? 'Creating grant…' : 'Create HCB grant & fulfill'}
+                      </Button>
+                    </div>
+                  ) : hcb_connected ? (
+                    <p className="text-sm text-amber-600">
+                      This order has no dollar amount, so the grant has to be created on HCB by hand.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      Connect HCB under Admin → API Keys to create grants without leaving Forge.
+                    </p>
+                  )}
+                  <p className="text-sm text-muted-foreground">
+                    {hcb_connected && grantAmountUsd != null ? 'Or open' : 'Open'} HCB with the amount and recipient
+                    prefilled, create the grant, then paste the link back here.
+                  </p>
+                  {(order.grant_purpose || order.grant_description) && (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {order.grant_purpose && <CopyField label="Purpose" value={order.grant_purpose} />}
+                      {order.grant_description && <CopyField label="Description" value={order.grant_description} />}
+                    </div>
+                  )}
+                  <Button asChild variant="outline">
+                    <a href={hcbGrantUrl} target="_blank" rel="noopener noreferrer">
+                      <ExternalLink className="size-4" />
+                      Create HCB grant (prefilled)
+                    </a>
+                  </Button>
+                  <Input
+                    type="url"
+                    value={grantLink}
+                    onChange={(e) => setGrantLink(e.target.value)}
+                    placeholder="https://hcb.hackclub.com/..."
+                  />
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    Upload a screenshot showing the product was purchased/shipped to the user.
+                  </p>
+                  <div
+                    onClick={() => fileInputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault()
+                      setDragOver(true)
+                    }}
+                    onDragLeave={() => setDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault()
+                      setDragOver(false)
+                      pickShippingScreenshot(e.dataTransfer.files?.[0] ?? null)
+                    }}
+                    className={`flex min-h-64 cursor-pointer flex-col items-center justify-center gap-3 rounded-md border-2 border-dashed p-6 text-center transition-colors ${
+                      dragOver ? 'border-primary bg-primary/5' : 'border-border hover:bg-muted/40'
+                    }`}
+                  >
+                    {screenshotPreviewUrl ? (
+                      <img
+                        src={screenshotPreviewUrl}
+                        alt="Shipping screenshot preview"
+                        className="max-h-56 max-w-full rounded-md border border-border object-contain"
+                      />
+                    ) : (
+                      <>
+                        <ImageIcon className="size-8 text-muted-foreground" />
+                        <p className="text-sm text-muted-foreground">
+                          Drag and drop a screenshot here, or click to browse
+                        </p>
+                      </>
+                    )}
+                    {shippingScreenshot && <p className="text-xs text-muted-foreground">{shippingScreenshot.name}</p>}
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => pickShippingScreenshot(e.target.files?.[0] ?? null)}
+                    className="hidden"
+                  />
+                </>
+              )}
+
+              <Button onClick={fulfill} disabled={fulfilling}>
                 <CheckCircle2 className="size-4" />
                 Mark Fulfilled
               </Button>
@@ -459,7 +662,7 @@ export default function AdminOrdersShow({
           </Card>
         )}
 
-        {order.status === 'fulfilled' && order.hcb_grant_link && (
+        {order.status === 'fulfilled' && order.fulfillment_method !== 'physical_product' && order.hcb_grant_link && (
           <Card>
             <CardHeader>
               <CardTitle>Grant link</CardTitle>
@@ -477,6 +680,28 @@ export default function AdminOrdersShow({
             </CardContent>
           </Card>
         )}
+
+        {order.status === 'fulfilled' &&
+          order.fulfillment_method === 'physical_product' &&
+          order.shipping_screenshot_url && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Shipping screenshot</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <a href={order.shipping_screenshot_url} target="_blank" rel="noopener noreferrer">
+                  <img
+                    src={order.shipping_screenshot_url}
+                    alt="Shipping screenshot"
+                    className="max-h-96 rounded-md border border-border"
+                  />
+                </a>
+                {order.fulfilled_at && (
+                  <p className="text-xs text-muted-foreground">Fulfilled on {order.fulfilled_at}</p>
+                )}
+              </CardContent>
+            </Card>
+          )}
       </div>
     </>
   )

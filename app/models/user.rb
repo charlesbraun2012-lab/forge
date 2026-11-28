@@ -28,9 +28,11 @@
 #  last_name             :string
 #  last_seen_at          :datetime
 #  maintenance_bypass    :boolean          default(FALSE), not null
+#  nda_bypass            :boolean          default(FALSE), not null
 #  onboarded_at          :datetime
 #  permissions           :string           default([]), not null, is an Array
 #  phone_number          :string
+#  placeholder           :boolean          default(FALSE), not null
 #  postal_code           :string
 #  referral_code         :string
 #  region                :string           default("rest_of_world")
@@ -69,6 +71,7 @@ class User < ApplicationRecord
 
   enum :guild, { rivendell: 0, erebor: 1, edoras: 2, valinor: 3 }
   scope :in_guild, ->(name) { where(guild: name) }
+  scope :placeholders, -> { where(placeholder: true) }
 
   after_commit :enqueue_guild_channel_invite, on: %i[create update], if: :saved_change_to_guild?
 
@@ -94,6 +97,8 @@ class User < ApplicationRecord
   has_many :project_collaborations, class_name: "ProjectCollaborator", dependent: :destroy
   has_many :collaborated_projects, through: :project_collaborations, source: :project
   has_many :project_payouts, dependent: :destroy
+  has_one :contractor_agreement, dependent: :destroy
+  has_many :contractor_invoices, dependent: :destroy
   has_many :collaboration_invites_received, class_name: "CollaborationInvite", foreign_key: :invitee_id, dependent: :destroy, inverse_of: :invitee
   has_many :collaboration_invites_sent, class_name: "CollaborationInvite", foreign_key: :inviter_id, dependent: :destroy, inverse_of: :inviter
   has_many :referrals_made, class_name: "Referral", foreign_key: :referrer_id, dependent: :destroy, inverse_of: :referrer
@@ -209,8 +214,8 @@ class User < ApplicationRecord
   encrypts :hca_token
 
   validates :avatar, :display_name, :email, :timezone, presence: true
-  validates :slack_id, presence: true
-  validates :hca_id, presence: true
+  validates :slack_id, presence: true, unless: :placeholder?
+  validates :hca_id, presence: true, unless: :placeholder?
   validates :roles, presence: true
   validates :is_banned, inclusion: { in: [ true, false ] }
   validates :region, inclusion: { in: REGION_KEYS }, allow_nil: true
@@ -266,20 +271,24 @@ class User < ApplicationRecord
     ships
     feature_flags
     audit_log
+    metrics
     jobs
     third_party
     support
     hackatime
+    nda
     orders
+    grant_merges
     referrals
+    contractor
     superadmin
   ].freeze
 
   ROLE_DEFAULT_PERMISSIONS = {
-    "admin" => AVAILABLE_PERMISSIONS - %w[superadmin],
+    "admin" => AVAILABLE_PERMISSIONS - %w[superadmin contractor],
     "reviewer" => %w[pending_reviews review_tier_1 review_tier_2 review_tier_3 review_tier_4 review_requirements projects ships hackatime],
     "support" => %w[projects users support],
-    "fulfillment" => %w[projects ships orders]
+    "fulfillment" => %w[projects ships orders grant_merges]
   }.freeze
 
   def has_permission?(perm)
@@ -316,7 +325,7 @@ class User < ApplicationRecord
   end
 
   def has_built_project?
-    projects.kept.where.not(built_at: nil).exists?
+    projects.kept.where.not(built_at: nil).or(projects.kept.build_reviews.approved).exists?
   end
 
   def can_buy_shop_items?
@@ -327,6 +336,10 @@ class User < ApplicationRecord
     return false if birthday.blank?
 
     ((Date.current - birthday) / 365.25).floor >= 19
+  end
+
+  def aged_out_on
+    birthday + 19.years if over_18_on_file?
   end
 
   IDV_VERIFIED_STATUSES = %w[verified verified_eligible].freeze
@@ -381,13 +394,15 @@ class User < ApplicationRecord
       raise StandardError, "No identity data in HCA response"
     end
 
-    if ysws_ineligible?(identity)
+    hca_id = identity["id"]
+    email = identity["primary_email"]
+    user = User.where(placeholder: false).find_by(hca_id: hca_id)
+
+    if user.blank? && ysws_ineligible?(identity)
       raise StandardError, "Sorry, Forge is for YSWS-eligible teen builders. You're not eligible to participate."
     end
 
-    hca_id = identity["id"]
-    email = identity["primary_email"]
-    user = User.find_by(hca_id: hca_id)
+    user ||= claim_placeholder(identity, access_token)
 
     if user.present?
       Rails.logger.tagged("UserCreation") do
@@ -411,11 +426,9 @@ class User < ApplicationRecord
   end
 
   def apply_hca_identity(identity)
-    return if identity.blank?
+    return false if identity.blank?
 
-    addr = Array(identity["addresses"]).first
-    addr = identity["address"] if addr.blank? && identity["address"].is_a?(Hash)
-    addr ||= {}
+    addr = primary_hca_address(identity)
 
     birthday_val = begin
       Date.parse(identity["birthday"].to_s)
@@ -424,35 +437,98 @@ class User < ApplicationRecord
     end
 
     attrs = {
-      address_line1: pick(addr, %w[line_1 address_line_1 address_line1 line1 street]).presence,
-      address_line2: pick(addr, %w[line_2 address_line_2 address_line2 line2]).presence,
-      city: pick(addr, %w[city locality]).presence,
-      state: pick(addr, %w[state state_province province region]).presence,
-      country: pick(addr, %w[country country_code]).presence,
-      postal_code: pick(addr, %w[postal_code zip zip_code postcode]).presence,
-      phone_number: (pick(identity, %w[phone_number phone]).presence || pick(addr, %w[phone_number phone]).presence),
       birthday: birthday_val,
       verification_status: identity["verification_status"].presence
     }.compact
 
-    update(attrs) if attrs.any?
+    if addr.present?
+      attrs.merge!(
+        address_line1: pick(addr, %w[line_1 address_line_1 address_line1 line1 street]).presence,
+        address_line2: pick(addr, %w[line_2 address_line_2 address_line2 line2]).presence,
+        city: pick(addr, %w[city locality]).presence,
+        state: pick(addr, %w[state state_province province region]).presence,
+        country: pick(addr, %w[country country_code]).presence,
+        postal_code: pick(addr, %w[postal_code zip zip_code postcode]).presence
+      )
+    end
+
+    phone = pick(identity, %w[phone_number phone]).presence || pick(addr || {}, %w[phone_number phone]).presence
+    attrs[:phone_number] = phone if phone.present?
+
+    return true if attrs.empty?
+
+    update(attrs).tap do |saved|
+      unless saved
+        Rails.logger.tagged("HcaIdentity") do
+          Rails.logger.warn({
+            event: "apply_hca_identity_failed",
+            user_id: id,
+            errors: errors.full_messages
+          }.to_json)
+        end
+      end
+    end
   end
 
-  def self.create_from_hca(identity, access_token)
-    email = identity["primary_email"]
+  PLACEHOLDER_AVATAR = "/static-assets/pfp_fallback.webp".freeze
+
+  def self.find_or_create_placeholder!(email)
+    normalized = email.to_s.strip.downcase
+    raise ArgumentError, "placeholder needs an email" unless normalized =~ URI::MailTo::EMAIL_REGEXP
+
+    kept.find_by("LOWER(email) = ?", normalized) || create!(
+      email: normalized,
+      display_name: normalized.split("@").first,
+      avatar: PLACEHOLDER_AVATAR,
+      timezone: "UTC",
+      slack_id: "",
+      hca_id: "",
+      placeholder: true,
+      roles: [ "user" ]
+    )
+  end
+
+  def self.claim_placeholder(identity, access_token)
+    email = identity["primary_email"].to_s.strip.downcase
+    return nil if email.blank?
+
+    placeholder = kept.placeholders.find_by("LOWER(email) = ?", email)
+    return nil unless placeholder
+
+    placeholder.update!(hca_attributes(identity, access_token).merge(placeholder: false))
+    placeholder
+  end
+
+  def self.hca_attributes(identity, access_token)
     first_name = identity["first_name"] || ""
     last_name = identity["last_name"] || ""
-    display_name = first_name.presence || identity["id"] || "User"
-    avatar = identity["profile_picture"].presence || "/static-assets/pfp_fallback.webp"
-    timezone = "UTC"
-    slack_id = identity["slack_id"] || ""
-    verification_status = identity["verification_status"] || ""
-    is_adult = determine_is_adult(identity)
     birthday = begin
       Date.parse(identity["birthday"].to_s)
     rescue StandardError
       nil
     end
+
+    {
+      email: identity["primary_email"],
+      display_name: first_name.presence || identity["id"] || "User",
+      first_name: first_name.presence,
+      last_name: last_name.presence,
+      birthday: birthday,
+      avatar: identity["profile_picture"].presence || PLACEHOLDER_AVATAR,
+      timezone: "UTC",
+      slack_id: identity["slack_id"] || "",
+      verification_status: identity["verification_status"] || "",
+      hca_token: access_token,
+      hca_id: identity["id"],
+      is_adult: determine_is_adult(identity),
+      is_banned: false,
+      roles: [ "user" ]
+    }
+  end
+
+  def self.create_from_hca(identity, access_token)
+    email = identity["primary_email"]
+    attrs = hca_attributes(identity, access_token)
 
     if email.blank? || !(email =~ URI::MailTo::EMAIL_REGEXP)
       Rails.logger.warn({
@@ -467,28 +543,13 @@ class User < ApplicationRecord
       Rails.logger.info({
         event: "hca_user_found",
         email: email,
-        display_name: display_name,
-        slack_id: slack_id,
-        is_adult: is_adult
+        display_name: attrs[:display_name],
+        slack_id: attrs[:slack_id],
+        is_adult: attrs[:is_adult]
       }.to_json)
     end
 
-    User.create!(
-      email: email,
-      display_name: display_name,
-      first_name: first_name.presence,
-      last_name: last_name.presence,
-      birthday: birthday,
-      avatar: avatar,
-      timezone: timezone,
-      slack_id: slack_id,
-      verification_status: verification_status,
-      hca_token: access_token,
-      hca_id: identity["id"],
-      is_adult: is_adult,
-      is_banned: false,
-      roles: [ "user" ]
-    )
+    User.create!(attrs)
   end
 
   def refresh_profile_from_slack
@@ -556,6 +617,13 @@ class User < ApplicationRecord
   end
 
   private
+
+  def primary_hca_address(identity)
+    addresses = Array(identity["addresses"]).select { |a| a.is_a?(Hash) }
+    addr = addresses.find { |a| a["primary"] || a[:primary] } || addresses.first
+    addr = identity["address"] if addr.blank? && identity["address"].is_a?(Hash)
+    addr
+  end
 
   def pick(hash, keys)
     return "" unless hash.is_a?(Hash)

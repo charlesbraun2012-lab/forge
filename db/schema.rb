@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_04_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -91,6 +91,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.bigint "enqueued_by_id"
     t.text "error"
     t.string "forge_id", null: false
+    t.jsonb "justification_check"
     t.jsonb "payload", default: {}, null: false
     t.bigint "project_id"
     t.datetime "sent_at"
@@ -148,10 +149,12 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.bigint "actor_id"
     t.decimal "amount", precision: 10, scale: 2, null: false
     t.datetime "created_at", null: false
+    t.bigint "project_id"
     t.text "reason", null: false
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
     t.index ["actor_id"], name: "index_coin_adjustments_on_actor_id"
+    t.index ["project_id"], name: "index_coin_adjustments_on_project_id"
     t.index ["user_id"], name: "index_coin_adjustments_on_user_id"
   end
 
@@ -169,12 +172,51 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.index ["status"], name: "index_collaboration_invites_on_status"
   end
 
+  create_table "contractor_agreements", force: :cascade do |t|
+    t.integer "approve_rate_cents", default: 125, null: false
+    t.datetime "billable_from", null: false
+    t.string "contract_version", null: false
+    t.datetime "created_at", null: false
+    t.integer "reject_rate_cents", default: 75, null: false
+    t.integer "return_rate_cents", default: 75, null: false
+    t.datetime "signed_at", null: false
+    t.string "signed_email"
+    t.string "signed_ip"
+    t.string "signed_name", null: false
+    t.datetime "updated_at", null: false
+    t.bigint "user_id", null: false
+    t.index ["user_id"], name: "index_contractor_agreements_on_user_id", unique: true
+  end
+
+  create_table "contractor_invoices", force: :cascade do |t|
+    t.bigint "contractor_agreement_id", null: false
+    t.datetime "created_at", null: false
+    t.jsonb "line_items", default: [], null: false
+    t.datetime "paid_at"
+    t.bigint "paid_by_id"
+    t.integer "review_count", default: 0, null: false
+    t.datetime "signed_at"
+    t.string "signed_ip"
+    t.string "signed_name"
+    t.integer "status", default: 0, null: false
+    t.integer "total_cents", default: 0, null: false
+    t.datetime "updated_at", null: false
+    t.bigint "user_id", null: false
+    t.date "week_start", null: false
+    t.index ["contractor_agreement_id"], name: "index_contractor_invoices_on_contractor_agreement_id"
+    t.index ["paid_by_id"], name: "index_contractor_invoices_on_paid_by_id"
+    t.index ["status"], name: "index_contractor_invoices_on_status"
+    t.index ["user_id", "week_start"], name: "index_contractor_invoices_on_user_id_and_week_start", unique: true
+    t.index ["user_id"], name: "index_contractor_invoices_on_user_id"
+  end
+
   create_table "devlogs", force: :cascade do |t|
     t.decimal "approved_hours"
     t.text "content"
+    t.boolean "content_lost", default: false, null: false
     t.datetime "created_at", null: false
     t.date "entry_date"
-    t.string "lapse_url"
+    t.string "lapse_urls", default: [], null: false, array: true
     t.bigint "project_id", null: false
     t.text "review_feedback"
     t.datetime "reviewed_at"
@@ -231,6 +273,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.datetime "created_at", null: false
     t.text "description"
     t.datetime "fulfilled_at"
+    t.string "fulfillment_method"
+    t.datetime "hcb_card_frozen_at"
     t.string "hcb_grant_link"
     t.string "kind", null: false
     t.bigint "project_id"
@@ -255,8 +299,18 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.index ["user_id"], name: "index_orders_on_user_id"
   end
 
+  create_table "orphaned_lapse_links", force: :cascade do |t|
+    t.datetime "created_at", null: false
+    t.string "lapse_url", null: false
+    t.bigint "project_id", null: false
+    t.string "title", null: false
+    t.datetime "updated_at", null: false
+    t.index ["project_id"], name: "index_orphaned_lapse_links_on_project_id"
+  end
+
   create_table "project_collaborators", force: :cascade do |t|
     t.datetime "created_at", null: false
+    t.string "hackatime_projects", default: [], null: false, array: true
     t.bigint "project_id", null: false
     t.datetime "updated_at", null: false
     t.bigint "user_id", null: false
@@ -322,12 +376,17 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.string "hackatime_projects", default: [], null: false, array: true
     t.boolean "hidden", default: false, null: false
     t.string "journal_branch"
+    t.boolean "journal_parse_failed", default: false, null: false
     t.datetime "journal_synced_at"
     t.integer "kudos_count", default: 0, null: false
     t.bigint "linked_project_id"
+    t.string "macondo_project_id"
+    t.integer "macondo_tier"
+    t.datetime "macondo_tier_confirmed_at"
     t.string "name", null: false
     t.decimal "override_hours"
     t.text "override_hours_justification"
+    t.bigint "parent_project_id"
     t.text "pitch_text"
     t.text "readme_cache"
     t.datetime "readme_fetched_at"
@@ -358,7 +417,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.index ["discarded_at"], name: "index_projects_on_discarded_at"
     t.index ["flagged_by_id"], name: "index_projects_on_flagged_by_id"
     t.index ["flagged_for_review_at"], name: "index_projects_on_flagged_for_review_at"
-    t.index ["linked_project_id"], name: "index_projects_on_linked_project_id_for_build_reviews", unique: true, where: "(build_review = true)"
+    t.index ["linked_project_id"], name: "index_projects_on_linked_project_id_for_build_reviews", unique: true, where: "((build_review = true) AND (discarded_at IS NULL))"
+    t.index ["macondo_project_id"], name: "index_projects_on_macondo_project_id", unique: true
+    t.index ["parent_project_id"], name: "index_projects_on_parent_project_id"
     t.index ["requirements_checked_at"], name: "index_projects_on_requirements_checked_at"
     t.index ["requirements_checked_by_id"], name: "index_projects_on_requirements_checked_by_id"
     t.index ["staff_pick_at"], name: "index_projects_on_staff_pick_at"
@@ -545,6 +606,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.datetime "created_at", null: false
     t.text "description"
     t.boolean "enabled", default: true, null: false
+    t.text "hcb_description"
+    t.string "hcb_purpose", limit: 30
     t.string "image_url"
     t.string "internal_order_link"
     t.decimal "internal_price_usd", precision: 10, scale: 2
@@ -674,6 +737,29 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.index ["key"], name: "index_solid_queue_semaphores_on_key", unique: true
   end
 
+  create_table "spork_checks", force: :cascade do |t|
+    t.datetime "checked_at"
+    t.datetime "checking_at"
+    t.bigint "checking_by_id"
+    t.datetime "created_at", null: false
+    t.text "error_message"
+    t.datetime "innocent_at"
+    t.bigint "innocent_by_id"
+    t.text "innocent_note"
+    t.integer "match_count", default: 0, null: false
+    t.bigint "project_id", null: false
+    t.string "repo"
+    t.jsonb "results", default: [], null: false
+    t.jsonb "screen_errors", default: [], null: false
+    t.datetime "updated_at", null: false
+    t.string "verdict"
+    t.index ["checking_by_id"], name: "index_spork_checks_on_checking_by_id"
+    t.index ["innocent_at"], name: "index_spork_checks_on_innocent_at"
+    t.index ["innocent_by_id"], name: "index_spork_checks_on_innocent_by_id"
+    t.index ["project_id"], name: "index_spork_checks_on_project_id", unique: true
+    t.index ["verdict"], name: "index_spork_checks_on_verdict"
+  end
+
   create_table "streak_break_notices", force: :cascade do |t|
     t.date "broke_on", null: false
     t.datetime "created_at", null: false
@@ -768,9 +854,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
     t.string "last_name"
     t.datetime "last_seen_at"
     t.boolean "maintenance_bypass", default: false, null: false
+    t.boolean "nda_bypass", default: false, null: false
     t.datetime "onboarded_at"
     t.string "permissions", default: [], null: false, array: true
     t.string "phone_number"
+    t.boolean "placeholder", default: false, null: false
     t.string "postal_code"
     t.string "referral_code"
     t.string "region", default: "rest_of_world"
@@ -808,11 +896,16 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
   add_foreign_key "audit_events", "users", column: "actor_id"
   add_foreign_key "badges", "users"
   add_foreign_key "badges", "users", column: "awarder_id"
+  add_foreign_key "coin_adjustments", "projects"
   add_foreign_key "coin_adjustments", "users"
   add_foreign_key "coin_adjustments", "users", column: "actor_id"
   add_foreign_key "collaboration_invites", "projects"
   add_foreign_key "collaboration_invites", "users", column: "invitee_id"
   add_foreign_key "collaboration_invites", "users", column: "inviter_id"
+  add_foreign_key "contractor_agreements", "users"
+  add_foreign_key "contractor_invoices", "contractor_agreements"
+  add_foreign_key "contractor_invoices", "users"
+  add_foreign_key "contractor_invoices", "users", column: "paid_by_id"
   add_foreign_key "devlogs", "projects"
   add_foreign_key "devlogs", "users"
   add_foreign_key "devlogs", "users", column: "reviewer_id"
@@ -824,6 +917,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
   add_foreign_key "orders", "users"
   add_foreign_key "orders", "users", column: "assigned_to_id"
   add_foreign_key "orders", "users", column: "reviewer_id"
+  add_foreign_key "orphaned_lapse_links", "projects"
   add_foreign_key "project_collaborators", "projects"
   add_foreign_key "project_collaborators", "users"
   add_foreign_key "project_notes", "projects"
@@ -833,6 +927,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
   add_foreign_key "project_views", "projects"
   add_foreign_key "project_views", "users"
   add_foreign_key "projects", "projects", column: "linked_project_id"
+  add_foreign_key "projects", "projects", column: "parent_project_id"
   add_foreign_key "projects", "users"
   add_foreign_key "projects", "users", column: "flagged_by_id"
   add_foreign_key "projects", "users", column: "requirements_checked_by_id"
@@ -865,6 +960,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_08_24_130000) do
   add_foreign_key "solid_queue_ready_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "solid_queue_recurring_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "solid_queue_scheduled_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
+  add_foreign_key "spork_checks", "projects"
+  add_foreign_key "spork_checks", "users", column: "checking_by_id"
+  add_foreign_key "spork_checks", "users", column: "innocent_by_id"
   add_foreign_key "streak_break_notices", "users"
   add_foreign_key "streak_days", "users"
   add_foreign_key "user_login_days", "users"

@@ -9,6 +9,7 @@
 #                         admin_tier_reviews GET    /admin/reviews/:tier(.:format)                                                                    admin/reviews#index {tier: /t[1-4]/}
 #                  admin_reviews_leaderboard GET    /admin/reviews/leaderboard(.:format)                                                              admin/reviews#leaderboard
 #                 admin_requirements_reviews GET    /admin/reviews/requirements(.:format)                                                             admin/reviews#requirements
+#                      admin_flagged_reviews GET    /admin/reviews/flagged(.:format)                                                                  admin/reviews#flagged
 #                               admin_review GET    /admin/reviews/:id(.:format)                                                                      admin/reviews#show
 #                          admin_skip_review POST   /admin/reviews/:id/skip(.:format)                                                                 admin/reviews#skip
 #                         admin_track_review POST   /admin/reviews/:id/track(.:format)                                                                admin/reviews#track
@@ -23,7 +24,7 @@
 #                  change_tier_admin_project POST   /admin/projects/:id/change_tier(.:format)                                                         admin/projects#change_tier
 #          convert_review_type_admin_project POST   /admin/projects/:id/convert_review_type(.:format)                                                 admin/projects#convert_review_type
 #                     add_note_admin_project POST   /admin/projects/:id/add_note(.:format)                                                            admin/projects#add_note
-#                 mark_unbuilt_admin_project POST   /admin/projects/:id/mark_unbuilt(.:format)                                                        admin/projects#mark_unbuilt
+#                 toggle_built_admin_project POST   /admin/projects/:id/toggle_built(.:format)                                                        admin/projects#toggle_built
 #               reverse_review_admin_project POST   /admin/projects/:id/reverse_review(.:format)                                                      admin/projects#reverse_review
 #        ai_requirements_check_admin_project POST   /admin/projects/:id/ai_requirements_check(.:format)                                               admin/projects#ai_requirements_check
 # ai_requirements_check_status_admin_project GET    /admin/projects/:id/ai_requirements_check_status(.:format)                                        admin/projects#ai_requirements_check_status
@@ -124,10 +125,10 @@
 #                      admin_audit_log_entry GET    /admin/audit_log/:id(.:format)                                                                    admin/audit_log#show
 #                             admin_database GET    /admin/database(.:format)                                                                         admin/database#index
 #                       admin_database_query POST   /admin/database/query(.:format)                                                                   admin/database#query
-#                               admin_claude GET    /admin/claude(.:format)                                                                           admin/claude#show
-#                                            POST   /admin/claude(.:format)                                                                           admin/claude#update
-#                          admin_claude_test POST   /admin/claude/test(.:format)                                                                      admin/claude#test
-#                                            DELETE /admin/claude(.:format)                                                                           admin/claude#destroy
+#                             admin_api_keys GET    /admin/api_keys(.:format)                                                                         admin/api_keys#index
+#                              admin_api_key POST   /admin/api_keys/:id(.:format)                                                                     admin/api_keys#update
+#                         admin_api_key_test POST   /admin/api_keys/:id/test(.:format)                                                                admin/api_keys#test
+#                                      admin DELETE /admin/api_keys/:id(.:format)                                                                     admin/api_keys#destroy
 #                 reply_admin_support_ticket POST   /admin/support/:id/reply(.:format)                                                                admin/support_tickets#reply
 #                 claim_admin_support_ticket POST   /admin/support/:id/claim(.:format)                                                                admin/support_tickets#claim
 #               resolve_admin_support_ticket POST   /admin/support/:id/resolve(.:format)                                                              admin/support_tickets#resolve
@@ -188,6 +189,7 @@
 #                                            PUT    /reels/:id(.:format)                                                                              reels#update
 #                                            DELETE /reels/:id(.:format)                                                                              reels#destroy
 #                import_from_github_projects POST   /projects/import_from_github(.:format)                                                            projects#import_from_github
+#               import_from_macondo_projects POST   /projects/import_from_macondo(.:format)                                                           projects#import_from_macondo
 #                hackatime_projects_projects GET    /projects/hackatime_projects(.:format)                                                            projects#hackatime_projects
 #                  submit_for_review_project POST   /projects/:id/submit_for_review(.:format)                                                         projects#submit_for_review
 #                           ai_check_project GET    /projects/:id/ai_check(.:format)                                                                  projects#ai_check
@@ -210,7 +212,9 @@
 #                       project_devlog_image POST   /projects/:project_id/devlog_image(.:format)                                                      devlogs#upload_image
 #              project_collaboration_invites POST   /projects/:project_id/invites(.:format)                                                           collaboration_invites#create
 #               project_collaboration_invite DELETE /projects/:project_id/invites/:id(.:format)                                                       collaboration_invites#destroy
-#                       project_collaborator DELETE /projects/:project_id/collaborators/:id(.:format)                                                 project_collaborators#destroy
+#                       project_collaborator PATCH  /projects/:project_id/collaborators/:id(.:format)                                                 project_collaborators#update
+#                                            PUT    /projects/:project_id/collaborators/:id(.:format)                                                 project_collaborators#update
+#                                            DELETE /projects/:project_id/collaborators/:id(.:format)                                                 project_collaborators#destroy
 #                               project_view POST   /projects/:project_id/view(.:format)                                                              projects/views#create
 #                              project_reels GET    /projects/:project_id/reels(.:format)                                                             reels#manage
 #                                            POST   /projects/:project_id/reels(.:format)                                                             reels#create
@@ -315,6 +319,7 @@ Rails.application.routes.draw do
       resources :projects, only: [ :index, :show, :destroy ] do
         member do
           post :review
+      post :check_draft_justification
           post :restore
           post :toggle_hidden
           post :toggle_shadow_ban
@@ -322,7 +327,7 @@ Rails.application.routes.draw do
           post :change_tier
           post :convert_review_type
           post :add_note
-          post :mark_unbuilt
+          post :toggle_built
           post :reverse_review
           post :ai_requirements_check
           get :ai_requirements_check_status
@@ -356,6 +361,7 @@ Rails.application.routes.draw do
           get :coin_history
           post :toggle_shop_unlocked
           post :toggle_maintenance_bypass
+          post :toggle_nda_bypass
           post :toggle_bypass_idv
           post :sync_idv
           post :generate_referral_code
@@ -386,10 +392,28 @@ Rails.application.routes.draw do
           post :approve
           post :reject
           post :fulfill
+          post :create_grant
           post :reassign
+          get :shipping_screenshot
         end
       end
       resources :shop_items, only: [ :index, :create, :update, :destroy ]
+      resource :my_contract, only: [ :show ], controller: "my_contract" do
+        post :sign
+      end
+      resources :contractors, only: [ :index, :show ] do
+        member do
+          post :mark_all_paid
+        end
+      end
+      resources :contractor_agreements, only: [ :show, :update ]
+      resources :contractor_invoices, only: [ :show, :destroy ] do
+        member do
+          post :sign
+          post :mark_paid
+        end
+      end
+      resources :grant_merges, only: [ :index, :create ]
       resources :rsvps, only: [ :index, :destroy ] do
         collection do
           get :export
@@ -422,6 +446,20 @@ Rails.application.routes.draw do
           post :ban_all
         end
       end
+      post "nda_check" => "nda_checks#create", as: :nda_check
+      resource :nda, only: [ :show ], controller: "nda" do
+        post :refresh
+      end
+      get "spork" => "spork#index", as: :spork
+      post "spork/sweep" => "spork#sweep", as: :spork_sweep
+      post "spork/screen/:project_id" => "spork#screen", as: :spork_screen
+      post "spork/innocent/:project_id" => "spork#innocent", as: :spork_innocent
+      post "spork/unmark_innocent/:project_id" => "spork#unmark_innocent", as: :spork_unmark_innocent
+      post "spork/checking/:project_id" => "spork#start_checking", as: :spork_start_checking
+      post "spork/stop_checking/:project_id" => "spork#stop_checking", as: :spork_stop_checking
+      post "spork/flag/:project_id" => "spork#flag", as: :spork_flag
+      post "spork/lookup" => "spork#lookup", as: :spork_lookup
+      get "spork/lookup/:token" => "spork#lookup_status", as: :spork_lookup_status
       get "metrics" => "metrics#index", as: :metrics
       get "airtable_sync" => "airtable_sync#index", as: :airtable_sync
       post "airtable_sync/recheck" => "airtable_sync#recheck", as: :airtable_sync_recheck
@@ -436,10 +474,12 @@ Rails.application.routes.draw do
       get "audit_log/:id" => "audit_log#show", as: :audit_log_entry
       get "database" => "database#index", as: :database
       post "database/query" => "database#query"
-      get "claude" => "claude#show", as: :claude
-      post "claude" => "claude#update"
-      post "claude/test" => "claude#test"
-      delete "claude" => "claude#destroy"
+      get "macondo_import" => "macondo_imports#show", as: :macondo_import
+      post "macondo_import" => "macondo_imports#create"
+      get "api_keys" => "api_keys#index", as: :api_keys
+      post "api_keys/:id" => "api_keys#update", as: :api_key
+      post "api_keys/:id/test" => "api_keys#test", as: :api_key_test
+      delete "api_keys/:id" => "api_keys#destroy"
       resources :support_tickets, only: [ :index, :show, :destroy ], path: "support" do
         member do
           post :reply
@@ -465,6 +505,13 @@ Rails.application.routes.draw do
   get "auth/hca/start" => "auth#new", as: :hca_start
   get "auth/hca/callback" => "auth#create", as: :hca_callback
   delete "auth/signout" => "auth#destroy", as: :signout
+
+  constraints StaffConstraint.new do
+    get "auth/hcb/start" => "admin/hcb_connections#new", as: :hcb_start
+    get "auth/hcb/callback" => "admin/hcb_connections#create", as: :hcb_callback
+    post "auth/hcb/test" => "admin/hcb_connections#test", as: :hcb_test
+    delete "auth/hcb" => "admin/hcb_connections#destroy", as: :hcb_disconnect
+  end
 
   post "impersonate/:user_id" => "impersonations#create", as: :impersonate
   delete "impersonate" => "impersonations#destroy", as: :stop_impersonating
@@ -515,10 +562,12 @@ Rails.application.routes.draw do
   resources :projects, except: :index do
     collection do
       post :import_from_github
+      post :import_from_macondo
       get :hackatime_projects
     end
     member do
       post :submit_for_review
+      post :confirm_macondo_tier
       get :ai_check
       post :run_ai_check
       get :ai_check_status
@@ -526,6 +575,7 @@ Rails.application.routes.draw do
       get :export_devlogs
       post :resubmit_pitch
       post :upload_cover_image
+      post :crop_cover_image
       patch :set_devlog_mode
       patch :link_repo
       patch :set_journal_branch
@@ -534,8 +584,13 @@ Rails.application.routes.draw do
     end
     resources :devlogs, only: [ :show, :create, :update, :destroy ]
     post "devlog_image" => "devlogs#upload_image", as: :devlog_image
+    resources :orphaned_lapse_links, only: [ :destroy ] do
+      member do
+        patch :relink
+      end
+    end
     resources :collaboration_invites, only: [ :create, :destroy ], path: "invites"
-    resources :collaborators, only: [ :destroy ], controller: "project_collaborators"
+    resources :collaborators, only: [ :update, :destroy ], controller: "project_collaborators"
     resource :view, only: [ :create ], module: :projects, controller: "views"
     resources :reels, only: [ :new, :create ] do
       collection do

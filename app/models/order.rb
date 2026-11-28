@@ -2,26 +2,28 @@
 #
 # Table name: orders
 #
-#  id               :bigint           not null, primary key
-#  amount_usd       :decimal(10, 2)
-#  coin_cost        :decimal(10, 2)   not null
-#  description      :text
-#  fulfilled_at     :datetime
-#  hcb_grant_link   :string
-#  kind             :string           not null
-#  quantity         :integer          default(1), not null
-#  region           :string
-#  review_notes     :text
-#  reviewed_at      :datetime
-#  slack_message_ts :string
-#  status           :integer          default("pending"), not null
-#  created_at       :datetime         not null
-#  updated_at       :datetime         not null
-#  assigned_to_id   :bigint
-#  project_id       :bigint
-#  reviewer_id      :bigint
-#  shop_item_id     :bigint
-#  user_id          :bigint           not null
+#  id                 :bigint           not null, primary key
+#  amount_usd         :decimal(10, 2)
+#  coin_cost          :decimal(10, 2)   not null
+#  description        :text
+#  fulfilled_at       :datetime
+#  fulfillment_method :string
+#  hcb_card_frozen_at :datetime
+#  hcb_grant_link     :string
+#  kind               :string           not null
+#  quantity           :integer          default(1), not null
+#  region             :string
+#  review_notes       :text
+#  reviewed_at        :datetime
+#  slack_message_ts   :string
+#  status             :integer          default("pending"), not null
+#  created_at         :datetime         not null
+#  updated_at         :datetime         not null
+#  assigned_to_id     :bigint
+#  project_id         :bigint
+#  reviewer_id        :bigint
+#  shop_item_id       :bigint
+#  user_id            :bigint           not null
 #
 # Indexes
 #
@@ -48,8 +50,28 @@ class Order < ApplicationRecord
 
   has_paper_trail
 
-  KINDS = %w[direct_grant shop_item].freeze
+  KINDS = %w[direct_grant shop_item supercon_ticket flight_reimbursement].freeze
+  FULFILLMENT_METHODS = %w[grant physical_product].freeze
+  ALLOWED_SCREENSHOT_CONTENT_TYPES = %w[
+    image/png
+    image/jpeg
+    image/gif
+    image/webp
+    image/bmp
+    image/tiff
+    image/heic
+    image/heif
+    image/avif
+  ].freeze
   DIRECT_GRANT_RATIO = 1.0
+  SUPERCON_TICKET_COST = 300
+  FLIGHT_REIMBURSEMENT_COST = 8
+  FLIGHT_REIMBURSEMENT_USD = 10
+  KIND_LABELS = {
+    "direct_grant" => "Direct project grant",
+    "supercon_ticket" => "Supercon ticket",
+    "flight_reimbursement" => "$#{FLIGHT_REIMBURSEMENT_USD} flight reimbursement"
+  }.freeze
 
   belongs_to :user
   belongs_to :project, optional: true
@@ -57,9 +79,12 @@ class Order < ApplicationRecord
   belongs_to :reviewer, class_name: "User", optional: true
   belongs_to :assigned_to, class_name: "User", optional: true
 
+  has_one_attached :shipping_screenshot
+
   enum :status, { pending: 0, approved: 1, fulfilled: 2, rejected: 3 }
 
   validates :kind, inclusion: { in: KINDS }
+  validates :fulfillment_method, inclusion: { in: FULFILLMENT_METHODS }, allow_nil: true
   validates :coin_cost, numericality: { greater_than: 0 }
   validates :quantity, numericality: { only_integer: true, greater_than: 0 }
   validates :amount_usd, numericality: { greater_than: 0 }, if: :direct_grant?
@@ -79,8 +104,38 @@ class Order < ApplicationRecord
     kind == "shop_item"
   end
 
+  def supercon_ticket?
+    kind == "supercon_ticket"
+  end
+
+  def flight_reimbursement?
+    kind == "flight_reimbursement"
+  end
+
   def kind_label
-    direct_grant? ? "Direct project grant" : (shop_item&.name || "Shop item")
+    KIND_LABELS[kind] || shop_item&.name || "Shop item"
+  end
+
+  def grant_purpose
+    direct_grant? ? "Project Funding" : shop_item&.grant_purpose
+  end
+
+  def grant_description
+    return shop_item&.hcb_description unless direct_grant?
+
+    "please only spend this on parts/hardware for your forge project! (#{project&.name})"
+  end
+
+  def grant_amount_usd
+    return amount_usd&.to_f unless shop_item?
+    return nil if shop_item&.internal_price_usd.blank?
+
+    (shop_item.internal_price_usd.to_f * quantity).round(2)
+  end
+
+  def grant_amount_cents
+    usd = grant_amount_usd
+    usd && (usd * 100).round
   end
 
   def self.direct_grant_cost(amount_usd)

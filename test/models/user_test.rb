@@ -28,9 +28,11 @@
 #  last_name             :string
 #  last_seen_at          :datetime
 #  maintenance_bypass    :boolean          default(FALSE), not null
+#  nda_bypass            :boolean          default(FALSE), not null
 #  onboarded_at          :datetime
 #  permissions           :string           default([]), not null, is an Array
 #  phone_number          :string
+#  placeholder           :boolean          default(FALSE), not null
 #  postal_code           :string
 #  referral_code         :string
 #  region                :string           default("rest_of_world")

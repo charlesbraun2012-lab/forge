@@ -6,11 +6,13 @@ import { ReviewTopBar } from '@/components/admin/review/ReviewTopBar'
 import { ConcurrentReviewersBanner } from '@/components/admin/review/ConcurrentReviewersBanner'
 import { ClaimBanner, type ClaimState } from '@/components/admin/review/ClaimBanner'
 import { SiblingReviewPanel } from '@/components/admin/review/SiblingReviewPanel'
+import { SubprojectsPanel } from '@/components/admin/review/SubprojectsPanel'
 import { FlagBanner } from '@/components/admin/review/FlagBanner'
+import { AgedOutBanner } from '@/components/admin/review/AgedOutBanner'
 import { FlagDialog } from '@/components/admin/review/FlagDialog'
 import { ProjectOverviewCard } from '@/components/admin/review/ProjectOverviewCard'
 import { FlagCards } from '@/components/admin/review/FlagCards'
-import { ContentTabs } from '@/components/admin/review/ContentTabs'
+import { ContentTabs, visibleTabValues } from '@/components/admin/review/ContentTabs'
 import { ReviewerTimeAudit } from '@/components/admin/review/ReviewerTimeAudit'
 import { DecisionPanel } from '@/components/admin/review/DecisionPanel'
 import { RequirementsPanel } from '@/components/admin/review/RequirementsPanel'
@@ -22,8 +24,17 @@ import { useReviewHeartbeat } from '@/hooks/useReviewHeartbeat'
 import { useReviewShortcuts } from '@/hooks/useReviewShortcuts'
 import { trackReviewEvent } from '@/lib/reviewTracker'
 import { buildJustification, buildTimeEvidence, type CommitStats } from '@/lib/justificationPreview'
+import { hasBlockingIssues, lintJustification, type JustificationRules } from '@/lib/justificationLint'
+import {
+  approvedFor,
+  claimedFor,
+  initialDeflations,
+  unexplainedDeflations,
+  type Deflation,
+} from '@/components/admin/review/JournalDeflationTable'
 import type {
   AiCheckResult,
+  InvalidReviewField,
   ConcurrentReviewer,
   Reviewer,
   ReviewNote,
@@ -33,7 +44,25 @@ import type {
 } from '@/components/admin/review/types'
 import type { ReviewEvent } from '@/components/admin/AdminReviewTimeline'
 
-const TAB_VALUES = ['journal', 'readme', 'pitch', 'description', 'notes', 'timeline', 'ai_check', 'files', 'changes']
+interface ReviewDraft {
+  reasoning: string
+  technicalFeatures: string
+  additionalJustification: string
+  deflations: Record<number, Deflation>
+}
+
+/**
+ * Options for the review page's side-actions — sending a Slack message, changing
+ * tier, flagging, taking over, refreshing the README.
+ *
+ * Inertia defaults `preserveState` to false, so every one of these used to remount
+ * the page component and silently wipe the whole decision form: justification,
+ * technical features, extra context, feedback, the duplicate acknowledgement and
+ * every per-entry deflation number and reason. Only the checklist survived,
+ * because it is the one thing kept in localStorage. On a 37-entry project that
+ * meant retyping everything to send one message.
+ */
+const STAY_ON_PAGE = { preserveScroll: true, preserveState: true } as const
 
 function openExternal(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer')
@@ -52,6 +81,7 @@ export default function AdminReviewsShow({
   claim,
   session_stats,
   checkpoint_channel_configured,
+  justification_rules,
 }: {
   project: ReviewProject
   session: ReviewSession | null
@@ -61,10 +91,11 @@ export default function AdminReviewsShow({
   reviewer: Reviewer
   review_history: ReviewEvent[]
   notes: ReviewNote[]
-  can: { review: boolean; requirements_check: boolean; claim: boolean }
+  can: { review: boolean; requirements_check: boolean; claim: boolean; unflag: boolean }
   claim: ClaimState
   session_stats: SessionStats | null
   checkpoint_channel_configured: boolean
+  justification_rules: JustificationRules | null
 }) {
   const isTerminal = project.status !== 'pending'
   const { releaseSession } = useReviewHeartbeat(
@@ -154,7 +185,7 @@ export default function AdminReviewsShow({
       `/admin/projects/${project.id}/review`,
       { decision: 'refresh_readme' },
       {
-        preserveScroll: true,
+        ...STAY_ON_PAGE,
         onFinish: () => {
           setTimeout(() => {
             router.reload({ only: ['project'], onFinish: () => setReadmeRefreshing(false) })
@@ -189,17 +220,52 @@ export default function AdminReviewsShow({
   const checklistDone = project.review_checklist.filter((item) => checks[item.key]).length
   const checklistComplete = checklistDone === project.review_checklist.length
 
-  const [reasoning, setReasoning] = useState('')
+  const draftStorageKey = `review:draft:${project.id}`
+  const [storedDraft] = useState<Partial<ReviewDraft>>(() => {
+    try {
+      const stored = localStorage.getItem(draftStorageKey)
+      if (stored) return JSON.parse(stored) as Partial<ReviewDraft>
+    } catch {}
+    return {}
+  })
+  const [reasoning, setReasoning] = useState(storedDraft.reasoning ?? '')
   const [timeSummary, setTimeSummary] = useState(() => buildTimeEvidence(project))
   const autoTimeSummary = useRef(timeSummary)
-  const [technicalFeatures, setTechnicalFeatures] = useState('')
-  const [additionalJustification, setAdditionalJustification] = useState('')
-  const [evidence, setEvidence] = useState('')
+  const [technicalFeatures, setTechnicalFeatures] = useState(storedDraft.technicalFeatures ?? '')
+  const [additionalJustification, setAdditionalJustification] = useState(storedDraft.additionalJustification ?? '')
+  const [duplicateAcknowledgement, setDuplicateAcknowledgement] = useState('')
+  // Prefilled with each entry's claimed hours. This is the only place hours are
+  // set, so the justification and the submitted total cannot disagree.
+  const [deflations, setDeflations] = useState<Record<number, Deflation>>(() => {
+    const initial = initialDeflations(project.devlogs)
+    const stored = storedDraft.deflations ?? {}
+    return Object.fromEntries(Object.entries(initial).map(([id, value]) => [id, stored[Number(id)] ?? value]))
+  })
+  useEffect(() => {
+    const initial = initialDeflations(project.devlogs)
+    const deflationsEdited = Object.entries(deflations).some(
+      ([id, value]) => value.hours !== initial[Number(id)]?.hours || value.reason !== '',
+    )
+    try {
+      if (reasoning || technicalFeatures || additionalJustification || deflationsEdited) {
+        localStorage.setItem(
+          draftStorageKey,
+          JSON.stringify({ reasoning, technicalFeatures, additionalJustification, deflations } satisfies ReviewDraft),
+        )
+      } else {
+        localStorage.removeItem(draftStorageKey)
+      }
+    } catch {}
+  }, [draftStorageKey, project.devlogs, reasoning, technicalFeatures, additionalJustification, deflations])
+  const setDeflation = useCallback((id: number, patch: Partial<Deflation>) => {
+    setDeflations((current) => {
+      const existing = current[id] ?? { hours: '', reason: '' }
+      return { ...current, [id]: { ...existing, ...patch } }
+    })
+  }, [])
+  const [justificationAudit, setJustificationAudit] = useState<AiCheckResult | null>(null)
+  const [justificationAuditing, setJustificationAuditing] = useState(false)
   const [feedback, setFeedback] = useState('')
-  const [overrideHours, setOverrideHours] = useState<string>(
-    project.override_hours != null ? String(project.override_hours) : '',
-  )
-  const [overrideJustification, setOverrideJustification] = useState(project.override_hours_justification ?? '')
   const [submitting, setSubmitting] = useState<null | 'approve' | 'return' | 'reject' | 'draft' | 'requirements_met'>(
     null,
   )
@@ -211,12 +277,16 @@ export default function AdminReviewsShow({
   const [dmBody, setDmBody] = useState('')
   const [dmSlackId, setDmSlackId] = useState(project.user_slack_id ?? '')
   const [dmSending, setDmSending] = useState(false)
-  const [activeTab, setActiveTab] = useState('journal')
+  // Every review opens on the digest: the pace, gaps and hour outliers it
+  // surfaces are what the hours decision turns on, and reading entries in order
+  // is the 25-minute review reviewers complained about.
+  const [activeTab, setActiveTab] = useState('digest')
+  // Shared with the tab strip so the number-key shortcuts never point at a
+  // tab that is hidden for this project's tier.
+  const tabValues = useMemo(() => visibleTabValues(project), [project])
   const [helpOpen, setHelpOpen] = useState(false)
   const [rejectOpen, setRejectOpen] = useState(false)
-  const [invalidField, setInvalidField] = useState<
-    'conclusion' | 'technical' | 'feedback' | 'override' | 'checklist' | null
-  >(null)
+  const [invalidField, setInvalidField] = useState<InvalidReviewField | null>(null)
   const [takingOver, setTakingOver] = useState(false)
   const [flagOpen, setFlagOpen] = useState(false)
   const [flagReason, setFlagReason] = useState('')
@@ -266,7 +336,7 @@ export default function AdminReviewsShow({
       `/admin/projects/${project.id}/send_checkpoint_message`,
       { body, user_slack_id: slackId },
       {
-        preserveScroll: true,
+        ...STAY_ON_PAGE,
         onFinish: () => {
           setCheckpointSending(false)
           setCheckpointOpen(false)
@@ -297,7 +367,7 @@ export default function AdminReviewsShow({
       `/admin/projects/${project.id}/send_dm_message`,
       { body, user_slack_id: slackId },
       {
-        preserveScroll: true,
+        ...STAY_ON_PAGE,
         onFinish: () => {
           setDmSending(false)
           setDmOpen(false)
@@ -310,12 +380,49 @@ export default function AdminReviewsShow({
   const builderMentionPreview = checkpointSlackId.trim() ? `<@${checkpointSlackId.trim()}>` : '<@?>'
 
   const claimedHours = project.devlog_hours
-  const approvedHours = useMemo(() => {
-    const v = parseFloat(overrideHours)
-    if (overrideHours.trim() === '' || !Number.isFinite(v)) return claimedHours
-    return Math.max(0, Math.min(v, claimedHours))
-  }, [overrideHours, claimedHours])
+  // Approved hours are the sum of the per-entry approvals — never typed twice.
+  const approvedHours = useMemo(
+    () => Math.round(project.devlogs.reduce((sum, e) => sum + approvedFor(e, deflations[e.id]), 0) * 100) / 100,
+    [project.devlogs, deflations],
+  )
   const deflation = Math.max(0, claimedHours - approvedHours)
+
+  // Each deflated entry states its own before/after and reason, which is what
+  // the fines ask for; the aggregate is composed rather than written by hand.
+  const overrideJustification = useMemo(
+    () =>
+      project.devlogs
+        .filter((e) => approvedFor(e, deflations[e.id]) < claimedFor(e) - 0.001)
+        .map((e) => {
+          const reason = (deflations[e.id]?.reason ?? '').trim()
+          // Entry titles contain colons ("August 12: Competition date!"), so the
+          // reason is separated with an em dash to stay unambiguous.
+          return `- "${e.title}" ${claimedFor(e).toFixed(1)}h → ${approvedFor(e, deflations[e.id]).toFixed(1)}h — ${reason}`
+        })
+        .join('\n'),
+    [project.devlogs, deflations],
+  )
+
+  // The evidence block reviewers asked to have prefilled, now carrying the
+  // per-entry outcome rather than just a link.
+  const evidence = useMemo(
+    () =>
+      project.devlogs
+        .map((e) => {
+          const claimed = claimedFor(e)
+          const approved = approvedFor(e, deflations[e.id])
+          const verdict =
+            approved < claimed - 0.001
+              ? `claimed ${claimed.toFixed(1)}h, approved ${approved.toFixed(1)}h`
+              : `${claimed.toFixed(1)}h approved in full`
+          const lapse = e.lapse_urls.length > 0 ? ` — timelapse: ${e.lapse_urls.join(', ')}` : ''
+          return `${window.location.origin}/projects/${project.id}#devlog-${e.id} — ${e.created_at}: ${e.title} (${verdict})${lapse}`
+        })
+        .join('\n'),
+    [project.devlogs, project.id, deflations],
+  )
+
+  const overrideHours = deflation > 0.001 ? String(approvedHours) : ''
   const previewCoins = Math.round(approvedHours * project.coin_rate * 100) / 100
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://forge.hackclub.com'
@@ -332,7 +439,7 @@ export default function AdminReviewsShow({
         approved_hours: approvedHours,
         repo_link: project.repo_link,
         devlog_count: project.devlogs.length,
-        timelapse_urls: [...new Set(project.devlogs.map((d) => (d.lapse_url ?? '').trim()).filter(Boolean))],
+        timelapse_urls: [...new Set(project.devlogs.flatMap((d) => d.lapse_urls))],
         public_url: `${origin}/projects/${project.id}`,
         admin_url: `${origin}/admin/projects/${project.id}`,
         time_summary: timeSummary,
@@ -341,6 +448,7 @@ export default function AdminReviewsShow({
         assessment: reasoning,
         additional_justification: additionalJustification,
         deflation_reason: overrideJustification,
+        subproject_note: project.subproject_note,
       }),
     [
       project,
@@ -362,7 +470,7 @@ export default function AdminReviewsShow({
       if (newTier === project.tier) return
       if (!confirm(`Change tier from ${project.tier.replace('_', ' ')} to ${newTier.replace('_', ' ')}?`)) return
       track('change_tier', { from: project.tier, to: newTier })
-      router.post(`/admin/projects/${project.id}/change_tier`, { tier: newTier }, { preserveScroll: true })
+      router.post(`/admin/projects/${project.id}/change_tier`, { tier: newTier }, STAY_ON_PAGE)
     },
     [project.id, project.tier, track],
   )
@@ -376,7 +484,7 @@ export default function AdminReviewsShow({
     )
       return
     track('convert_review_type', { to: toBuild ? 'build' : 'design' })
-    router.post(`/admin/projects/${project.id}/convert_review_type`, {}, { preserveScroll: true })
+    router.post(`/admin/projects/${project.id}/convert_review_type`, {}, STAY_ON_PAGE)
   }, [project.id, project.build_review, track])
 
   const submit = useCallback(
@@ -399,6 +507,14 @@ export default function AdminReviewsShow({
         payload.additional_justification = additionalJustification.trim() || null
         payload.evidence = evidence.trim() || null
         payload.feedback = feedback.trim() || null
+        payload.duplicate_acknowledgement = duplicateAcknowledgement.trim() || null
+        payload.journal_deflations = JSON.stringify(
+          project.devlogs.map((e) => ({
+            devlog_id: e.id,
+            approved_hours: approvedFor(e, deflations[e.id]),
+            reason: (deflations[e.id]?.reason ?? '').trim(),
+          })),
+        )
         if (overrideHours.trim() !== '') {
           payload.override_hours = overrideHours.trim()
           if (!overrideJustification.trim()) {
@@ -416,9 +532,19 @@ export default function AdminReviewsShow({
       }
       setSubmitting(decision)
       router.post(`/admin/projects/${project.id}/review`, payload, {
-        onSuccess: () => {
+        preserveScroll: true,
+        // Keep the form only if the decision was refused and we are back on the
+        // same still-pending project. Otherwise reset, so a reviewer's text can
+        // never carry over onto the next project in the queue.
+        preserveState: (page) => {
+          const next = (page.props as { project?: { id?: number; status?: string } }).project
+          return next?.id === project.id && next?.status === 'pending'
+        },
+        onSuccess: (page) => {
+          const next = (page.props as { project?: { id?: number; status?: string } }).project
           try {
             localStorage.removeItem(checklistStorageKey)
+            if (next?.id !== project.id || next?.status !== 'pending') localStorage.removeItem(draftStorageKey)
           } catch {}
         },
         onFinish: () => setSubmitting(null),
@@ -429,6 +555,7 @@ export default function AdminReviewsShow({
       project.review_checklist,
       checklistComplete,
       checklistStorageKey,
+      draftStorageKey,
       reasoning,
       timeSummary,
       technicalFeatures,
@@ -437,19 +564,126 @@ export default function AdminReviewsShow({
       feedback,
       overrideHours,
       overrideJustification,
+      duplicateAcknowledgement,
+      deflations,
+      project.devlogs,
       track,
     ],
   )
 
+  // Audits the justification the reviewer has typed so far. On demand rather
+  // than automatic: it costs a model call, and the static linter has already
+  // caught the phrasings we were fined for.
+  const runJustificationAudit = useCallback(async () => {
+    setJustificationAuditing(true)
+    track('justification_ai_audit')
+    try {
+      const res = await fetch(`/admin/projects/${project.id}/check_draft_justification`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-CSRF-Token': document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? '',
+        },
+        body: JSON.stringify({ justification: justificationPreview, approved_hours: approvedHours }),
+      })
+      // The endpoint answers with a JSON result even on failure, so read the
+      // body regardless of status. Anything that is not JSON (an auth redirect
+      // landing on an HTML page, a proxy error page) is reported with its status
+      // rather than collapsed into one unhelpful message.
+      const body = await res.text()
+      let parsed: { result?: AiCheckResult } | null = null
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+        parsed = null
+      }
+      setJustificationAudit(
+        parsed?.result ?? {
+          overall: 'error',
+          message: res.redirected
+            ? `The audit request was redirected to ${res.url} — you may not have review permission for this tier.`
+            : `The audit request failed (HTTP ${res.status}).`,
+        },
+      )
+    } catch (e) {
+      setJustificationAudit({
+        overall: 'error',
+        message: `Could not reach the audit endpoint: ${e instanceof Error ? e.message : 'network error'}`,
+      })
+    } finally {
+      setJustificationAuditing(false)
+    }
+  }, [project.id, justificationPreview, approvedHours, track])
+
+  const hasLapse = useMemo(() => project.devlogs.some((d) => d.lapse_urls.length > 0), [project.devlogs])
+
+  // Runs on every keystroke against the rule table the server sent, so the
+  // reviewer sees the problem while writing. The server re-runs the same rules
+  // on submit — this is the hint, not the gate.
+  const lintIssues = useMemo(
+    () =>
+      lintJustification(
+        {
+          timeSummary,
+          technicalFeatures,
+          evidence,
+          assessment: reasoning,
+          additional: additionalJustification,
+          deflationReason: overrideJustification,
+          claimedHours,
+          approvedHours,
+          journalOnly: project.devlog_mode !== 'git',
+          usesAi: project.uses_ai,
+          hasLapse,
+          redFlags: project.red_flags ?? [],
+        },
+        justification_rules,
+      ),
+    [
+      timeSummary,
+      technicalFeatures,
+      evidence,
+      reasoning,
+      additionalJustification,
+      overrideJustification,
+      claimedHours,
+      approvedHours,
+      project.devlog_mode,
+      project.uses_ai,
+      project.red_flags,
+      hasLapse,
+      justification_rules,
+    ],
+  )
+
+  const duplicateBlocked = project.duplicate_scan.verdict === 'blocked' && duplicateAcknowledgement.trim().length < 20
+
+  // The composed aggregate reason is long enough to satisfy the text linter even
+  // when every per-entry reason is blank, so the per-entry check has to be its
+  // own gate rather than relying on JustificationLint.
+  const missingDeflationReasons = useMemo(
+    () => unexplainedDeflations(project.devlogs, deflations),
+    [project.devlogs, deflations],
+  )
+
   const approveReason = useMemo<string | null>(() => {
+    if (project.self_review) return 'You cannot approve your own project'
     if (!checklistComplete)
       return `Complete the reviewer checklist (${checklistDone}/${project.review_checklist.length}) to approve`
     if (!technicalFeatures.trim()) return 'List the specific technical features to approve'
     if (!reasoning.trim()) return 'Explain why the hours match the work to approve'
     if (overrideHours.trim() !== '' && !overrideJustification.trim())
       return 'Add a deflation reason for the hours override'
+    if (duplicateBlocked) return 'Explain why this duplicate repo is not double-dipping to approve'
+    if (missingDeflationReasons.length > 0)
+      return `Give a reason for ${missingDeflationReasons.length} deflated journal entr${missingDeflationReasons.length === 1 ? 'y' : 'ies'}`
+    if (hasBlockingIssues(lintIssues))
+      return `Fix ${lintIssues.filter((i) => i.severity === 'block').length} justification issue(s) that would get us fined`
     return null
   }, [
+    project.self_review,
     checklistComplete,
     checklistDone,
     project.review_checklist.length,
@@ -457,13 +691,16 @@ export default function AdminReviewsShow({
     reasoning,
     overrideHours,
     overrideJustification,
+    duplicateBlocked,
+    missingDeflationReasons,
+    lintIssues,
   ])
   const returnReason = useMemo<string | null>(
     () => (!feedback.trim() ? 'Add feedback to the builder' : null),
     [feedback],
   )
 
-  const flash = useCallback((field: 'conclusion' | 'technical' | 'feedback' | 'override' | 'checklist') => {
+  const flash = useCallback((field: InvalidReviewField) => {
     setInvalidField(field)
     window.setTimeout(() => setInvalidField(null), 1200)
   }, [])
@@ -603,11 +840,7 @@ export default function AdminReviewsShow({
 
   const takeOver = useCallback(() => {
     setTakingOver(true)
-    router.post(
-      `/admin/reviews/${project.id}/claim`,
-      {},
-      { preserveScroll: true, onFinish: () => setTakingOver(false) },
-    )
+    router.post(`/admin/reviews/${project.id}/claim`, {}, { ...STAY_ON_PAGE, onFinish: () => setTakingOver(false) })
   }, [project.id])
 
   const submitFlag = useCallback(() => {
@@ -618,7 +851,7 @@ export default function AdminReviewsShow({
       `/admin/projects/${project.id}/flag_for_review`,
       { reason },
       {
-        preserveScroll: true,
+        ...STAY_ON_PAGE,
         onSuccess: () => {
           setFlagOpen(false)
           setFlagReason('')
@@ -633,7 +866,7 @@ export default function AdminReviewsShow({
     router.post(
       `/admin/projects/${project.id}/unflag_for_review`,
       {},
-      { preserveScroll: true, onFinish: () => setUnflagging(false) },
+      { ...STAY_ON_PAGE, onFinish: () => setUnflagging(false) },
     )
   }, [project.id])
 
@@ -655,7 +888,7 @@ export default function AdminReviewsShow({
     openCommits,
     runAiCheck,
     setTab: setActiveTab,
-    tabValues: TAB_VALUES,
+    tabValues,
     smartSubmit,
     toggleNotes: () => setActiveTab('notes'),
     toggleHelp: () => setHelpOpen((v) => !v),
@@ -680,15 +913,22 @@ export default function AdminReviewsShow({
         demoUrl={demoUrl}
       />
 
+      {project.self_review && (
+        <div className="rounded-md border border-red-600/50 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300">
+          This is your own project. You cannot approve it
+        </div>
+      )}
+
       {project.flagged_for_review && (
         <FlagBanner
           reason={project.flag_reason}
           flaggedBy={project.flagged_by_name}
-          canUnflag={reviewer.is_superadmin}
+          canUnflag={can.unflag}
           onUnflag={unflag}
           unflagging={unflagging}
         />
       )}
+      <AgedOutBanner members={project.aged_out_members} />
       {claim.locked_by && !requirementsOnly ? (
         <ClaimBanner claim={claim} onTakeOver={takeOver} takingOver={takingOver} />
       ) : (
@@ -726,6 +966,7 @@ export default function AdminReviewsShow({
 
         <div className="w-[440px] shrink-0 overflow-y-auto p-4 space-y-4">
           {project.sibling && <SiblingReviewPanel sibling={project.sibling} />}
+          <SubprojectsPanel parent={project.parent_project} subprojects={project.subprojects} />
           {isTerminal ? (
             <ReadOnlyDecision project={project} next_pending_id={next_pending_id} />
           ) : requirementsOnly ? (
@@ -768,22 +1009,25 @@ export default function AdminReviewsShow({
                   setTechnicalFeatures,
                   additionalJustification,
                   setAdditionalJustification,
-                  evidence,
-                  setEvidence,
                   feedback,
                   setFeedback,
-                  overrideHours,
-                  setOverrideHours,
-                  overrideJustification,
-                  setOverrideJustification,
                   submitting,
                 }}
+                deflations={deflations}
+                onDeflationChange={setDeflation}
+                approvedHours={approvedHours}
                 checks={checks}
                 onToggleCheck={toggleCheck}
                 claimedHours={claimedHours}
                 deflation={deflation}
                 previewCoins={previewCoins}
                 justificationPreview={justificationPreview}
+                lintIssues={lintIssues}
+                aiAudit={justificationAudit}
+                aiAuditing={justificationAuditing}
+                onRunAiAudit={runJustificationAudit}
+                duplicateAcknowledgement={duplicateAcknowledgement}
+                setDuplicateAcknowledgement={setDuplicateAcknowledgement}
                 approveReason={approveReason}
                 returnReason={returnReason}
                 invalidField={invalidField}

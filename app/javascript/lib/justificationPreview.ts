@@ -20,6 +20,7 @@ export interface JustificationContext {
   assessment: string
   additional_justification: string
   deflation_reason: string
+  subproject_note: string
 }
 
 function present(value: string | null | undefined): string {
@@ -77,7 +78,7 @@ function dateRange(isoValues: (string | null | undefined)[]): string {
 
 export function buildTimeEvidence(
   project: {
-    devlogs: { created_at_iso: string; lapse_url: string | null }[]
+    devlogs: { created_at_iso: string; lapse_urls: string[] }[]
     devlog_hours: number
     commits_url: string | null
   },
@@ -92,7 +93,7 @@ export function buildTimeEvidence(
       `${count} journal ${count === 1 ? 'entry' : 'entries'}${range}, ${formatHours(project.devlog_hours)} logged.`,
     )
 
-    const timelapses = project.devlogs.filter((d) => (d.lapse_url ?? '').trim()).length
+    const timelapses = project.devlogs.reduce((sum, d) => sum + d.lapse_urls.length, 0)
     if (timelapses > 0) parts.push(`${timelapses} timelapse ${timelapses === 1 ? 'link' : 'links'} attached.`)
   }
 
@@ -111,7 +112,8 @@ export function buildJustification(ctx: JustificationContext): string {
   const deflationRaw = Math.max(0, Math.round((ctx.claimed_hours - ctx.approved_hours) * 10) / 10)
   const deflation = String(deflationRaw).replace(/\.0$/, '')
   const deflationReason = (ctx.deflation_reason ?? '').trim()
-  const deflationSuffix = deflationRaw > 0 && deflationReason ? ` — reason: ${deflationReason}` : ''
+  // A multi-line list of per-entry reasons reads as a block, not a clause.
+  const deflationSuffix = deflationRaw > 0 && deflationReason ? `:\n${deflationReason}` : ''
   const reasoning = (ctx.assessment ?? '').trim() || '(no justification provided)'
   const additional = (ctx.additional_justification ?? '').trim()
   const additionalBlock = additional ? `\nAdditional justification:\n${additional}\n` : ''
@@ -126,7 +128,7 @@ This project was approved at ${approved}
 
 1. Journaling time was verified/deflated by ${ctx.reviewer_name}${emailPart} to ensure it matches our policy of what is allowed. Inactive and unrelated time was stripped according to our policy publicly available at here: https://forge.hackclub.com/docs/design/how-to-journal The project was then checked to ensure it meets our requirements of a "shipped" hardware project, which is publicly available here: https://forge.hackclub.com/docs/design/journal-format & https://forge.hackclub.com/docs/requirements/submitting
 
-3. A final check was done by Aarav (aarav@hackclub.com) and Souptik (Lead reviewer for forge), who is knowledgeable in hardware, to ensure nothing was missed prior, and that the projects meets our standards in terms of quality.
+3. A final check was done by Aarav (aarav@hackclub.com), who is knowledgeable in hardware, to ensure nothing was missed prior, and that the projects meets our standards in terms of quality.
 
 Time evidence:
 ${present(ctx.time_summary)}
@@ -143,7 +145,7 @@ ${deflation} hours of deflation was applied to meet our requirements${deflationS
 The final reviewer was asked to justify why this ship meets the standards of the Unified DB:
 
 ${reasoning}
-${additionalBlock}
+${additionalBlock}${ctx.subproject_note}
 !! To inspect the full review for this ship, including timelapses & journals, see: ${ctx.admin_url}
 
 For any questions, please reach out to aarav@hackclub.com.

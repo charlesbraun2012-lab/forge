@@ -12,26 +12,59 @@ class SyncJournalJob < ApplicationJob
     perform_later(project.id)
   end
 
-  def perform(project_id)
+  def perform(project_id, clear: false)
     project = Project.find(project_id)
     project.update_columns(journal_synced_at: Time.current)
-    return unless project.repo_link.present?
+    return :no_repo unless project.repo_link.present?
+
+    # A plain sync never removes existing entries on failure - only an explicit
+    # resync (clear) does, unless there's nothing to preserve in the first place.
+    wipe_on_failure = clear || !project.devlogs.exists?
 
     parsed = parse_repo_url(project.repo_link)
-    return unless parsed
+    unless parsed
+      project.update_column(:journal_parse_failed, true)
+      project.devlogs.delete_all if wipe_on_failure
+      return :invalid_repo
+    end
 
     branch = project.journal_branch.presence
 
     journal_content = fetch_journal(parsed, branch)
-    return unless journal_content.present?
+    if journal_content.nil?
+      project.update_column(:journal_parse_failed, true)
+      project.devlogs.delete_all if wipe_on_failure
+      return :fetch_failed
+    end
+
+    if journal_content.blank?
+      project.update_column(:journal_parse_failed, false)
+      project.devlogs.delete_all if wipe_on_failure
+      return :empty
+    end
 
     entries = parse_journal_entries(journal_content)
 
     if entries.empty?
-      entries = parse_with_ai(journal_content)
+      project.update_column(:journal_parse_failed, true)
+      project.devlogs.delete_all if wipe_on_failure
+      return :parse_failed
     end
 
-    return if entries.empty?
+    project.update_column(:journal_parse_failed, false)
+    current_titles = entries.map { |e| e[:title] }
+    preserved_lapse_urls = {}
+
+    if clear
+      project.devlogs.where("cardinality(lapse_urls) > 0").find_each do |d|
+        if current_titles.include?(d.title)
+          preserved_lapse_urls[d.title] = d.lapse_urls
+        else
+          stash_orphaned_lapse_links!(project, d.title, d.lapse_urls)
+        end
+      end
+      project.devlogs.delete_all
+    end
 
     raw_base = build_raw_base(parsed, branch)
     author = project.user
@@ -72,10 +105,45 @@ class SyncJournalJob < ApplicationJob
       end
     end
 
+    if clear
+      preserved_lapse_urls.each do |title, lapse_urls|
+        project.devlogs.where(title: title).update_all(lapse_urls: lapse_urls)
+      end
+    else
+      project.devlogs.where("cardinality(lapse_urls) > 0").where.not(title: current_titles).find_each do |d|
+        stash_orphaned_lapse_links!(project, d.title, d.lapse_urls)
+        d.update_column(:lapse_urls, [])
+      end
+    end
+
     author&.apply_streak_freezes!
+
+    :synced
   end
 
   private
+
+  def stash_orphaned_lapse_links!(project, title, lapse_urls)
+    urls = lapse_urls.uniq
+    return if urls.empty?
+
+    existing_urls = OrphanedLapseLink.where(project: project, title: title, lapse_url: urls).pluck(:lapse_url)
+    missing_urls = urls - existing_urls
+    return if missing_urls.empty?
+
+    now = Time.current
+    rows = missing_urls.map do |lapse_url|
+      {
+        project_id: project.id,
+        title: title,
+        lapse_url: lapse_url,
+        created_at: now,
+        updated_at: now
+      }
+    end
+
+    OrphanedLapseLink.insert_all!(rows)
+  end
 
   def parse_repo_url(url)
     match = url.match(%r{github\.com/([^/]+)/([^/]+?)(?:\.git)?(?:/|$)})
@@ -336,45 +404,5 @@ class SyncJournalJob < ApplicationJob
       content: body,
       time_spent: time_spent
     }
-  end
-
-  def parse_with_ai(content)
-    prompt = <<~PROMPT
-      Parse this JOURNAL.md file into individual devlog entries. Each entry should have a date/title, the content, and time spent.
-
-      Journal content:
-      #{content.truncate(4000)}
-
-      Respond in valid JSON only, no markdown fences:
-      [{"title": "entry title with date", "content": "the entry content", "time_spent": "time if mentioned or null"}]
-    PROMPT
-
-    response = Net::HTTP.post(
-      URI("https://ai.hackclub.com/proxy/v1/chat/completions"),
-      { model: "qwen/qwen3-32b", messages: [ { role: "user", content: prompt } ] }.to_json,
-      "Content-Type" => "application/json",
-      "Authorization" => "Bearer #{ENV['HACKCLUB_AI_API_KEY']}"
-    )
-
-    if response.is_a?(Net::HTTPSuccess)
-      ai_content = JSON.parse(response.body).dig("choices", 0, "message", "content") || ""
-      json_match = ai_content.match(/\[[\s\S]*\]/)
-      if json_match
-        data = JSON.parse(json_match[0])
-        return data.filter_map do |entry|
-          next if entry["title"].blank?
-          {
-            title: entry["title"],
-            content: entry["content"] || "",
-            time_spent: entry["time_spent"]
-          }
-        end
-      end
-    end
-
-    []
-  rescue StandardError => e
-    Rails.logger.error("AI journal parsing failed: #{e.message}")
-    []
   end
 end

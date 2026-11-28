@@ -120,11 +120,13 @@ class Admin::ReviewsController < Admin::ApplicationController
       can: {
         review: can_review,
         requirements_check: policy(@project).requirements_check?,
-        claim: !can_review || claim[:locked_by].nil? || current_user.superadmin?
+        claim: !can_review || claim[:locked_by].nil? || current_user.superadmin?,
+        unflag: current_user.superadmin? || current_user.has_permission?("fraud")
       },
       claim: claim,
       session_stats: current_user.superadmin? ? session_stats(@project) : nil,
-      checkpoint_channel_configured: ENV["FORGE_CHECKPOINT_CHANNEL_ID"].to_s.strip.present?
+      checkpoint_channel_configured: ENV["FORGE_CHECKPOINT_CHANNEL_ID"].to_s.strip.present?,
+      justification_rules: JustificationLint.rules_payload
     }
   end
 
@@ -343,7 +345,7 @@ class Admin::ReviewsController < Admin::ApplicationController
   end
 
   def set_project
-    @project = Project.includes(:user, :linked_project, :build_review_for_project, :ships).find(params[:id])
+    @project = Project.includes(:user, :linked_project, :build_review_for_project, :parent_project, :ships).find(params[:id])
   end
 
   def ensure_session(project)
@@ -413,6 +415,7 @@ class Admin::ReviewsController < Admin::ApplicationController
       devlog_mode: project.devlog_mode,
       uses_ai: project.uses_ai,
       ai_usage: project.ai_usage,
+      macondo_url: project.macondo_url,
       git_journal_url: git_journal_url_for(project),
       build_proof_url: project.build_proof_url,
       submission_requirements: SubmissionRequirements.for_project(project),
@@ -421,9 +424,13 @@ class Admin::ReviewsController < Admin::ApplicationController
       tags: project.tags,
       status: project.status,
       tier: project.tier,
+      review_tier: project.review_tier,
       budget: project.budget,
       build_review: project.build_review,
       linked_project: project.linked_project ? { id: project.linked_project.id, name: project.linked_project.name } : nil,
+      parent_project: project.parent_project ? { id: project.parent_project.id, name: project.parent_project.name, tier: project.parent_project.tier, status: project.parent_project.status } : nil,
+      subprojects: project.subprojects.kept.order(:created_at).map { |sub| { id: sub.id, name: sub.name, tier: sub.tier, status: sub.status } },
+      subproject_note: JustificationTemplate.subproject_note(project),
       coin_rate: project.coin_rate,
       total_hours: project.total_hours.to_f.round(1),
       devlog_hours: project.devlog_hours.to_f.round(1),
@@ -439,7 +446,7 @@ class Admin::ReviewsController < Admin::ApplicationController
       ai_check_result: project.ai_check_result_for_display,
       ai_check_ran_at: project.ai_check_ran_at&.strftime("%b %d, %Y %H:%M UTC"),
       from_slack: project.slack_message_ts.present?,
-      slack_url: project.slack_channel_id.present? && project.slack_message_ts.present? ? "https://hackclub.slack.com/archives/#{project.slack_channel_id}/p#{project.slack_message_ts.to_s.delete('.')}" : nil,
+      slack_url: project.slack_thread_url,
       created_at: project.created_at.strftime("%b %d, %Y"),
       created_at_iso: project.created_at.iso8601,
       user_id: project.user_id,
@@ -450,12 +457,17 @@ class Admin::ReviewsController < Admin::ApplicationController
       coins_earned_preview: project.group_project? ? ProjectPayoutCalculator.new(project).total : project.coin_rate.to_f * project.total_hours.to_f,
       is_group_project: project.group_project?,
       members: serialize_members_for_review(project),
+      aged_out_members: project.members.filter_map { |m| { display_name: m.display_name, aged_out_on: m.aged_out_on.strftime("%b %d, %Y") } if m.aged_out_on },
       devlogs: project.devlogs.includes(:user).order(created_at: :asc).map { |d| serialize_devlog(d) },
       sibling: sibling_review_summary(project),
       ships: project.ships.sort_by(&:created_at).reverse.map { |s| serialize_ship(s) },
       flagged_for_review: project.flagged_for_review?,
       flag_reason: project.flag_reason,
-      flagged_by_name: project.flagged_by&.display_name
+      flagged_by_name: project.flagged_by&.display_name,
+      journal_digest: JournalDigest.build(project),
+      duplicate_scan: DuplicateScan.run(project),
+      justification_guide: JustificationExamples.for_project(project),
+      self_review: project.user_id == current_user.id
     }
   end
 
@@ -537,13 +549,14 @@ class Admin::ReviewsController < Admin::ApplicationController
       content: devlog.content,
       time_spent: devlog.time_spent,
       time_hours: devlog.time_hours&.to_f,
-      lapse_url: devlog.lapse_url,
+      lapse_urls: devlog.lapse_urls,
       created_at: devlog.created_at.strftime("%b %d, %Y"),
       created_at_iso: devlog.created_at.iso8601,
       user_id: devlog.user_id,
       user_display_name: devlog.user.display_name,
       user_avatar: devlog.user.avatar,
       meets_requirements: devlog.meets_submission_requirements?,
+      content_lost: devlog.content_lost,
       validation: {
         content_length: details[:content_length],
         has_image: details[:has_image]

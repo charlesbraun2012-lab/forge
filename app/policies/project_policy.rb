@@ -17,6 +17,10 @@ class ProjectPolicy < ApplicationPolicy
     user.present?
   end
 
+  def import_from_macondo?
+    user.present?
+  end
+
   def hackatime_projects?
     user.present?
   end
@@ -28,12 +32,24 @@ class ProjectPolicy < ApplicationPolicy
 
   def destroy?
     return admin? if record.discarded?
-    admin? || owner?
+    return true if admin?
+    owner? && !record.approved?
   end
 
   def submit_for_review?
     return false unless owner?
     record.reviewable?
+  end
+
+  def confirm_macondo_tier?
+    return false if record.discarded?
+
+    owner? && record.imported_from_macondo? && !record.macondo_tier_confirmed?
+  end
+
+  def create_subproject?
+    return false if record.discarded? || record.build_review? || record.subproject?
+    owner?
   end
 
   def restore?
@@ -59,7 +75,11 @@ class ProjectPolicy < ApplicationPolicy
 
   def manage_team?
     return false if record.discarded?
-    owner? && !record.build_review?
+    owner?
+  end
+
+  def manage_lapse_links?
+    admin? || user&.reviewer? || member?
   end
 
   private

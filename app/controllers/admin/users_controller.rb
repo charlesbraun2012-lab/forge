@@ -37,7 +37,7 @@ class Admin::UsersController < Admin::ApplicationController
       },
       coin_adjustments: @user.coin_adjustments.includes(:actor).order(created_at: :desc).map { |a| serialize_adjustment(a) },
       hackatime: hackatime ? serialize_hackatime(hackatime) : nil,
-      can: { destroy: policy(@user).destroy?, restore: policy(@user).restore?, impersonate: !@user.staff? },
+      can: { destroy: policy(@user).destroy?, restore: policy(@user).restore?, adjust_coins: policy(@user).adjust_coins?, impersonate: !@user.staff?, nda_bypass: current_user.has_permission?("nda") },
       available_roles: %w[user admin reviewer support fulfillment forge_ui],
       available_permissions: User::AVAILABLE_PERMISSIONS,
       available_regions: HasRegion::REGIONS,
@@ -120,7 +120,7 @@ class Admin::UsersController < Admin::ApplicationController
 
   def toggle_shop_unlocked
     @user = User.find(params[:id])
-    authorize @user, :update?
+    authorize @user
     @user.update!(shop_unlocked: !@user.shop_unlocked)
     audit!("user.shop_unlocked_toggled", target: @user, metadata: { shop_unlocked: @user.shop_unlocked })
     redirect_to admin_user_path(@user), notice: @user.shop_unlocked? ? "#{@user.display_name}'s shop access unlocked." : "#{@user.display_name}'s shop access locked."
@@ -132,6 +132,16 @@ class Admin::UsersController < Admin::ApplicationController
     @user.update!(maintenance_bypass: !@user.maintenance_bypass)
     audit!("user.maintenance_bypass_toggled", target: @user, metadata: { maintenance_bypass: @user.maintenance_bypass })
     status = @user.maintenance_bypass? ? "can now bypass maintenance" : "no longer bypasses maintenance"
+    redirect_to admin_user_path(@user), notice: "#{@user.display_name} #{status}."
+  end
+
+  def toggle_nda_bypass
+    require_permission!("nda")
+    @user = User.find(params[:id])
+    authorize @user, :update?
+    @user.update!(nda_bypass: !@user.nda_bypass)
+    audit!("user.nda_bypass_toggled", target: @user, metadata: { nda_bypass: @user.nda_bypass })
+    status = @user.nda_bypass? ? "can now bypass the NDA check" : "no longer bypasses the NDA check"
     redirect_to admin_user_path(@user), notice: "#{@user.display_name} #{status}."
   end
 
@@ -150,11 +160,16 @@ class Admin::UsersController < Admin::ApplicationController
 
     identity = HcaService.identity(@user.hca_token)
     if identity.blank?
-      redirect_to admin_user_path(@user), alert: "Couldn't reach HCA."
+      redirect_to admin_user_path(@user), alert: "Couldn't reach HCA. Their token may have expired - they'll need to sign in again."
       return
     end
 
-    @user.apply_hca_identity(identity)
+    unless @user.apply_hca_identity(identity)
+      redirect_to admin_user_path(@user), alert: "HCA sent details we couldn't save: #{@user.errors.full_messages.to_sentence}"
+      return
+    end
+
+    @user.refresh_profile_from_slack
     audit!("user.idv_synced", target: @user, metadata: { from: "hca" })
     redirect_to admin_user_path(@user), notice: "Refreshed #{@user.display_name}'s identity from HCA."
   end
@@ -208,7 +223,7 @@ class Admin::UsersController < Admin::ApplicationController
 
   def adjust_coins
     @user = User.find(params[:id])
-    authorize @user, :show?
+    authorize @user
 
     amount = params[:amount].to_f
     reason = params[:reason].to_s.strip
@@ -270,6 +285,7 @@ class Admin::UsersController < Admin::ApplicationController
     end
     @user.update!(is_banned: true, ban_reason: reason)
     audit!("user.banned", target: @user, metadata: { reason: reason })
+    FreezeBannedUserCardsJob.perform_later(@user.id)
     redirect_to admin_user_path(@user), notice: "#{@user.display_name} has been banned."
   end
 
@@ -387,6 +403,7 @@ class Admin::UsersController < Admin::ApplicationController
       ban_reason: user.ban_reason,
       shop_unlocked: user.shop_unlocked,
       maintenance_bypass: user.maintenance_bypass,
+      nda_bypass: user.nda_bypass,
       verification_status: user.idv_display_status,
       bypass_idv: user.bypass_idv,
       idv_verified: user.idv_verified?,

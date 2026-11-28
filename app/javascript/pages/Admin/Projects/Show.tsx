@@ -39,6 +39,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/admin/ui/alert-dialog'
 import AdminReviewTimeline, { type ReviewEvent } from '@/components/admin/AdminReviewTimeline'
+import SporkCard, { type SporkCheckDetail } from '@/components/admin/SporkCard'
 import { cn } from '@/components/admin/lib/cn'
 import type { AdminProjectDetail, ProjectStatus, SharedProps } from '@/types'
 import { tierCoinRate } from '@/lib/tiers'
@@ -62,6 +63,7 @@ const statusConfig: Record<
   approved: { label: 'Approved', variant: 'success' },
   returned: { label: 'Returned', variant: 'warning' },
   rejected: { label: 'Rejected', variant: 'destructive' },
+  pitch_draft: { label: 'Pitch Draft', variant: 'secondary' },
   pitch_approved: { label: 'Pitch Approved', variant: 'success' },
   pitch_pending: { label: 'Pitch Review', variant: 'warning' },
 }
@@ -71,6 +73,7 @@ export default function AdminProjectsShow({
   notes,
   review_history,
   airtable_status,
+  spork,
   can,
 }: {
   project: AdminProjectDetail
@@ -83,6 +86,7 @@ export default function AdminProjectsShow({
   }[]
   review_history: ReviewEvent[]
   airtable_status: { in_airtable: boolean; record_id?: string; queue_status?: string }
+  spork: { enabled: boolean; flagged: boolean; check: SporkCheckDetail | null } | null
   can: { review: boolean; destroy: boolean; restore: boolean; reverse: boolean }
 }) {
   const isSuperadmin = !!usePage<SharedProps>().props.auth.user?.is_superadmin
@@ -103,6 +107,17 @@ export default function AdminProjectsShow({
   const sortedDevlogs = useMemo(() => {
     return [...project.devlogs].sort((a, b) => (devlogOrder === 'newest' ? b.id - a.id : a.id - b.id))
   }, [project.devlogs, devlogOrder])
+
+  function convertReviewType() {
+    const toBuild = !project.build_review
+    if (
+      !confirm(
+        `Convert this to a ${toBuild ? 'build' : 'design'} review? It moves to the ${toBuild ? 'build' : 'design'} queue.`,
+      )
+    )
+      return
+    router.post(`/admin/projects/${project.id}/convert_review_type`)
+  }
 
   function handleRestore() {
     if (!confirm(`Restore "${project.name}"?`)) return
@@ -159,9 +174,12 @@ export default function AdminProjectsShow({
     router.delete(`/admin/projects/${project.id}/notes/${noteId}`, { preserveScroll: true })
   }
 
-  function markUnbuilt() {
-    if (!confirm(`Mark "${project.name}" as unbuilt? Clears build proof and date.`)) return
-    router.post(`/admin/projects/${project.id}/mark_unbuilt`, {}, { preserveScroll: true })
+  function toggleBuilt() {
+    const message = project.built_at
+      ? `Mark "${project.name}" as unbuilt? Clears build proof and date.`
+      : `Mark "${project.name}" as built? This unlocks the shop for the owner.`
+    if (!confirm(message)) return
+    router.post(`/admin/projects/${project.id}/toggle_built`, {}, { preserveScroll: true })
   }
 
   const [reverseOpen, setReverseOpen] = useState(false)
@@ -239,6 +257,22 @@ export default function AdminProjectsShow({
                     </Badge>
                   </Link>
                 )}
+                {project.parent_project && (
+                  <Link href={`/admin/projects/${project.parent_project.id}`}>
+                    <Badge variant="outline" className="hover:bg-accent">
+                      Subproject of: {project.parent_project.name}
+                      <ExternalLink className="size-3" />
+                    </Badge>
+                  </Link>
+                )}
+                {project.subprojects.map((sub) => (
+                  <Link key={sub.id} href={`/admin/projects/${sub.id}`}>
+                    <Badge variant="outline" className="hover:bg-accent">
+                      Subproject: {sub.name}
+                      <ExternalLink className="size-3" />
+                    </Badge>
+                  </Link>
+                ))}
                 {project.is_discarded && <Badge variant="destructive">Deleted {project.discarded_at}</Badge>}
                 {project.slack_url && (
                   <a href={project.slack_url} target="_blank" rel="noopener noreferrer">
@@ -562,7 +596,16 @@ export default function AdminProjectsShow({
                             </span>
                           </div>
                         )}
-                        {!entry.meets_requirements && (
+                        {entry.content_lost && (
+                          <div className="rounded-md border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-700 dark:text-red-400">
+                            <p className="font-bold">Content vanished</p>
+                            <p className="mt-1">
+                              Entry body was lost in the database incident. Title and hours are intact — do not penalize
+                              the builder for this.
+                            </p>
+                          </div>
+                        )}
+                        {!entry.content_lost && !entry.meets_requirements && (
                           <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400">
                             <p className="font-bold">Entry doesn't meet requirements</p>
                             <ul className="space-y-0.5 mt-1 ml-4 list-disc">
@@ -583,17 +626,18 @@ export default function AdminProjectsShow({
                               {entry.time_spent}
                             </span>
                           )}
-                          {entry.lapse_url && (
+                          {entry.lapse_urls.map((url, i) => (
                             <a
-                              href={entry.lapse_url}
+                              key={url}
+                              href={url}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="flex items-center gap-1 text-foreground hover:underline"
                             >
                               <ExternalLink className="size-3" />
-                              Lapse
+                              Lapse{entry.lapse_urls.length > 1 ? ` ${i + 1}` : ''}
                             </a>
-                          )}
+                          ))}
                           <span className="text-muted-foreground">· {entry.created_at}</span>
                         </div>
                         <div className="markdown-content text-sm">
@@ -728,6 +772,16 @@ export default function AdminProjectsShow({
             </CardContent>
           </Card>
 
+          {spork && (
+            <SporkCard
+              projectId={project.id}
+              projectName={project.name}
+              enabled={spork.enabled}
+              flagged={spork.flagged}
+              check={spork.check}
+            />
+          )}
+
           {can.review && isPitchReview && (
             <Card>
               <CardHeader>
@@ -831,6 +885,22 @@ export default function AdminProjectsShow({
             </Card>
           )}
 
+          {can.review && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Review Type</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  Currently a {project.build_review ? 'build' : 'design'} review.
+                </p>
+                <Button variant="outline" className="w-full" onClick={convertReviewType}>
+                  {project.build_review ? 'Convert to design review' : 'Convert to build review'}
+                </Button>
+              </CardContent>
+            </Card>
+          )}
+
           <Card>
             <CardHeader>
               <CardTitle>Visibility</CardTitle>
@@ -895,28 +965,47 @@ export default function AdminProjectsShow({
             </CardContent>
           </Card>
 
-          {can.review && project.built_at && (
+          {can.review && !project.build_review && (
             <Card>
               <CardHeader>
                 <CardTitle>Build Status</CardTitle>
               </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-sm text-muted-foreground">Marked as built on {project.built_at}.</p>
+              <CardContent className="space-y-3 text-sm">
+                <div className="flex items-center justify-between">
+                  <div className="pr-3">
+                    <span>Built</span>
+                    <p className="text-xs text-muted-foreground">
+                      {project.built_at
+                        ? `Marked as built on ${project.built_at}.`
+                        : 'Marking as built unlocks the shop.'}
+                    </p>
+                  </div>
+                  <button
+                    onClick={toggleBuilt}
+                    className={cn(
+                      'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer',
+                      project.built_at ? 'bg-primary' : 'bg-muted',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'inline-block h-4 w-4 transform rounded-full bg-background transition-transform shadow',
+                        project.built_at ? 'translate-x-6' : 'translate-x-1',
+                      )}
+                    />
+                  </button>
+                </div>
                 {project.build_proof_url && (
                   <a
                     href={project.build_proof_url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="text-sm hover:underline inline-flex items-center gap-1"
+                    className="hover:underline inline-flex items-center gap-1"
                   >
                     View build proof
                     <ExternalLink className="size-3" />
                   </a>
                 )}
-                <Button variant="outline" size="sm" onClick={markUnbuilt}>
-                  <Undo2 className="size-4" />
-                  Mark Unbuilt
-                </Button>
               </CardContent>
             </Card>
           )}

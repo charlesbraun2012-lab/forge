@@ -22,6 +22,7 @@ import {
   ChevronsLeft,
   ChevronsRight,
   LogOut,
+  Merge,
   Sun,
   Moon,
   TableProperties,
@@ -29,7 +30,11 @@ import {
   PlayCircle,
   DollarSign,
   FileText,
+  FileSignature,
   Users2,
+  Import,
+  Receipt,
+  ScanSearch,
 } from 'lucide-react'
 import type { SharedProps } from '@/types'
 import { cn } from './lib/cn'
@@ -44,6 +49,7 @@ interface AdminStats {
   pending_reviews_tier_4: number
   pending_requirements_checks: number
   flagged_projects: number
+  spork_queue: number
   projects: number
   users: number
   pending_orders: number
@@ -65,11 +71,15 @@ interface AdminPermissions {
   ships: boolean
   feature_flags: boolean
   audit_log: boolean
+  metrics: boolean
   jobs: boolean
   third_party: boolean
   support: boolean
   orders: boolean
+  grant_merges: boolean
   referrals: boolean
+  nda: boolean
+  contractor: boolean
 }
 
 type PermKey = keyof AdminPermissions
@@ -139,7 +149,9 @@ function buildSections(): { items: NavItem[] }[] {
           statKey: 'flagged_projects',
           permission: 'fraud',
         },
+        { label: 'Spork', href: '/admin/spork', icon: ScanSearch, statKey: 'spork_queue', permission: 'fraud' },
         { label: 'Leaderboard', href: '/admin/reviews/leaderboard', icon: Trophy, permission: 'pending_reviews' },
+        { label: 'My Contract', href: '/admin/my_contract', icon: FileText, permission: 'contractor' },
       ],
     },
     {
@@ -160,6 +172,7 @@ function buildSections(): { items: NavItem[] }[] {
           permission: 'orders',
         },
         { label: 'Shop Items', href: '/admin/shop_items', icon: Store, permission: 'orders' },
+        { label: 'Grant Merger', href: '/admin/grant_merges', icon: Merge, permission: 'grant_merges' },
         { label: 'Referrals', href: '/admin/referrals', icon: Users2, permission: 'referrals' },
         { label: 'RSVPs', href: '/admin/rsvps', icon: Sparkles, permission: 'is_admin' },
       ],
@@ -168,6 +181,7 @@ function buildSections(): { items: NavItem[] }[] {
       items: [
         { label: 'Reel Ads', href: '/admin/reel_ads', icon: PlayCircle, permission: 'is_admin' },
         { label: 'Reel Payouts', href: '/admin/reel_payouts', icon: DollarSign, permission: 'is_superadmin' },
+        { label: 'Contractors', href: '/admin/contractors', icon: Receipt, permission: 'is_superadmin' },
       ],
     },
     {
@@ -182,9 +196,11 @@ function buildSections(): { items: NavItem[] }[] {
         { label: 'Airtable Sync', href: '/admin/airtable_sync', icon: Database, permission: 'is_admin' },
         { label: 'Slack Pings', href: '/admin/slack_pings', icon: MessageSquare, permission: 'is_admin' },
         { label: 'Review Audits', href: '/admin/review_audits', icon: Activity, permission: 'is_superadmin' },
-        { label: 'Metrics', href: '/admin/metrics', icon: BarChart3, permission: 'audit_log' },
+        { label: 'NDA', href: '/admin/nda', icon: FileSignature, permission: 'nda' },
+        { label: 'Metrics', href: '/admin/metrics', icon: BarChart3, permission: 'metrics' },
         { label: 'Database', href: '/admin/database', icon: Database, permission: 'is_admin' },
-        { label: 'Claude', href: '/admin/claude', icon: Bot, permission: 'is_superadmin' },
+        { label: 'API Keys', href: '/admin/api_keys', icon: Bot, permission: 'is_superadmin' },
+        { label: 'Macondo Import', href: '/admin/macondo_import', icon: Import, permission: 'is_superadmin' },
         { label: 'Airtable Queue', href: '/admin/airtable_queue', icon: TableProperties, permission: 'is_superadmin' },
         { label: 'Jobs', href: '/admin/jobs', icon: Briefcase, external: true, permission: 'jobs' },
         { label: 'Sentry', href: 'https://sentry.io', icon: Activity, external: true, permission: 'third_party' },
@@ -275,11 +291,15 @@ export default function AdminSidebar({
     ships: false,
     feature_flags: false,
     audit_log: false,
+    metrics: false,
     jobs: false,
     third_party: false,
     support: false,
     orders: false,
+    grant_merges: false,
     referrals: false,
+    nda: false,
+    contractor: false,
   }
 
   const pathname = typeof window !== 'undefined' ? window.location.pathname : ''
@@ -314,7 +334,7 @@ export default function AdminSidebar({
 
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-50 overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground flex flex-col transition-transform sm:transition-[width] duration-200 ease-in-out',
+          'print:hidden fixed inset-y-0 left-0 z-50 overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground flex flex-col transition-transform sm:transition-[width] duration-200 ease-in-out',
           collapsed ? '-translate-x-full sm:translate-x-0 w-56 sm:w-12' : 'translate-x-0 w-56',
         )}
       >

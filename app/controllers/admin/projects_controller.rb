@@ -1,9 +1,11 @@
 class Admin::ProjectsController < Admin::ApplicationController
-  REVIEW_SCREEN_ACTIONS = %i[review repo_tree commit_stats changes_since_review ai_requirements_check ai_requirements_check_status].freeze
+  include SporkProps
 
-  before_action :require_projects_permission!, except: REVIEW_SCREEN_ACTIONS
+  REVIEW_SCREEN_ACTIONS = %i[review repo_tree commit_stats changes_since_review ai_requirements_check ai_requirements_check_status check_draft_justification].freeze
+
+  before_action :require_projects_permission!, except: REVIEW_SCREEN_ACTIONS + [ :unflag_for_review ]
   before_action :require_review_screen_access!, only: REVIEW_SCREEN_ACTIONS
-  before_action :set_project, only: [ :show, :review, :destroy, :restore, :toggle_hidden, :toggle_shadow_ban, :toggle_staff_pick, :change_tier, :add_note, :destroy_note, :update_note, :flag_for_review, :unflag_for_review, :mark_unbuilt, :reverse_review, :ai_requirements_check, :ai_requirements_check_status, :repo_tree, :commit_stats, :changes_since_review, :send_checkpoint_message, :send_dm_message ]
+  before_action :set_project, only: [ :show, :review, :destroy, :restore, :toggle_hidden, :toggle_shadow_ban, :toggle_staff_pick, :change_tier, :add_note, :destroy_note, :update_note, :flag_for_review, :unflag_for_review, :toggle_built, :reverse_review, :ai_requirements_check, :ai_requirements_check_status, :check_draft_justification, :repo_tree, :commit_stats, :changes_since_review, :send_checkpoint_message, :send_dm_message, :convert_review_type ]
 
   def index
     scope = policy_scope(Project).includes(:user, :ships)
@@ -60,6 +62,7 @@ class Admin::ProjectsController < Admin::ApplicationController
       notes: @notes.map { |n| serialize_note(n) },
       review_history: @project.admin_review_history.map { |e| serialize_review_event(e) },
       airtable_status: airtable_status,
+      spork: current_user.has_permission?("fraud") ? { enabled: SporkService.enabled?, flagged: @project.flagged_for_review?, check: spork_check_props(@project.spork_check) } : nil,
       can: { review: policy(@project).review?, destroy: policy(@project).destroy?, restore: policy(@project).restore?, reverse: policy(@project).review? && %w[approved returned rejected].include?(@project.status) }
     }
   end
@@ -90,7 +93,10 @@ class Admin::ProjectsController < Admin::ApplicationController
 
   def restore
     authorize @project
-    @project.undiscard
+    unless @project.undiscard
+      return redirect_to admin_project_path(@project), alert: "Couldn't restore project: #{@project.errors.full_messages.to_sentence}"
+    end
+
     audit!("project.restored", target: @project)
     redirect_to admin_project_path(@project), notice: "Project '#{@project.name}' has been restored."
   end
@@ -138,7 +144,10 @@ class Admin::ProjectsController < Admin::ApplicationController
     if old_tier == "tier_1" && new_tier != "tier_1" && (@project.pitch_pending? || @project.draft?)
       attrs[:status] = :draft
     end
-    @project.update!(attrs)
+    unless @project.update(attrs)
+      redirect_to admin_project_path(@project), alert: @project.errors.full_messages.to_sentence
+      return
+    end
     audit!("project.tier_changed", target: @project, metadata: { old_tier: old_tier, new_tier: new_tier, auto_pending: attrs[:status] == :pending })
 
     if old_tier == "tier_1" && @project.slack_channel_id.present? && @project.slack_message_ts.present?
@@ -167,14 +176,14 @@ class Admin::ProjectsController < Admin::ApplicationController
     if @project.build_review?
       @project.update!(build_review: false, tier: Project::TIERS.last, linked_project_id: nil)
       audit!("project.review_type_changed", target: @project, metadata: { to: "design" })
-      redirect_to admin_review_path(@project), notice: "Converted to a design review."
+      redirect_back fallback_location: admin_review_path(@project), notice: "Converted to a design review."
     else
       @project.update!(build_review: true, tier: Project::BUILD_REVIEW_TIER, linked_project_id: nil)
       audit!("project.review_type_changed", target: @project, metadata: { to: "build" })
-      redirect_to admin_review_path(@project), notice: "Converted to a build review."
+      redirect_back fallback_location: admin_review_path(@project), notice: "Converted to a build review."
     end
   rescue ActiveRecord::RecordInvalid => e
-    redirect_to admin_review_path(@project), alert: "Couldn't convert: #{e.record.errors.full_messages.to_sentence}"
+    redirect_back fallback_location: admin_review_path(@project), alert: "Couldn't convert: #{e.record.errors.full_messages.to_sentence}"
   end
 
   def reverse_review
@@ -202,6 +211,7 @@ class Admin::ProjectsController < Admin::ApplicationController
 
     payouts = @project.project_payouts.includes(:user).to_a
     refunded_members = []
+    clawed_back_bonuses = []
     Project.transaction do
       @project.update!(
         status: :pending,
@@ -235,6 +245,7 @@ class Admin::ProjectsController < Admin::ApplicationController
             reason: "Review reversed for project #{@project.name} (##{@project.id}): #{reason}"
           )
         end
+        clawed_back_bonuses = SubprojectBonus.claw_back_for(@project, actor: current_user, reason: reason)
       end
     end
 
@@ -271,6 +282,7 @@ class Admin::ProjectsController < Admin::ApplicationController
       previous_coins_earned: previous_coins_earned,
       refunded: refund_requested && (refunded_members.any? || previous_coins_earned.to_f.positive?),
       refunded_members: refunded_members.presence,
+      subproject_bonus_clawed_back: clawed_back_bonuses.any? ? -clawed_back_bonuses.sum(&:amount).to_f : nil,
       cancelled_airtable: cancel_airtable,
       notified_slack: notify_slack_flag
     }.compact)
@@ -278,18 +290,24 @@ class Admin::ProjectsController < Admin::ApplicationController
     redirect_to admin_project_path(@project), notice: airtable_warning || "Review reversed. Project is back to pending."
   end
 
-  def mark_unbuilt
+  def toggle_built
     authorize @project, :review?
 
-    unless @project.built?
-      redirect_to admin_project_path(@project), alert: "Project is not currently marked as built."
+    if @project.build_review?
+      redirect_to admin_project_path(@project), alert: "Build reviews can't be marked as built. Toggle the linked project instead."
       return
     end
 
-    previous_proof = @project.build_proof_url
-    @project.update!(built_at: nil, build_proof_url: nil)
-    audit!("project.marked_unbuilt", target: @project, metadata: { previous_build_proof_url: previous_proof })
-    redirect_to admin_project_path(@project), notice: "Project marked as unbuilt."
+    if @project.built?
+      previous_proof = @project.build_proof_url
+      @project.update!(built_at: nil, build_proof_url: nil)
+      audit!("project.marked_unbuilt", target: @project, metadata: { previous_build_proof_url: previous_proof })
+      redirect_to admin_project_path(@project), notice: "Project marked as unbuilt."
+    else
+      @project.update!(built_at: Time.current)
+      audit!("project.marked_built", target: @project, metadata: { via: "admin_toggle" })
+      redirect_to admin_project_path(@project), notice: "Project marked as built."
+    end
   end
 
   def add_note
@@ -344,16 +362,49 @@ class Admin::ProjectsController < Admin::ApplicationController
   end
 
   def unflag_for_review
-    authorize @project, :review?
-
-    unless current_user.superadmin?
-      redirect_back fallback_location: admin_review_path(@project), alert: "Only superadmins can clear a review flag."
+    unless current_user.superadmin? || current_user.has_permission?("fraud")
+      redirect_back fallback_location: admin_review_path(@project), alert: "Only superadmins or fraud reviewers can clear a review flag."
       return
     end
 
     @project.update!(flagged_for_review_at: nil, flag_reason: nil, flagged_by: nil)
     audit!("project.unflagged_for_review", target: @project)
     redirect_back fallback_location: admin_review_path(@project), notice: "Flag cleared; project is back in the queue."
+  end
+
+  # Audits the justification a reviewer is still writing, so the AI verdict
+  # arrives before approval instead of after a fine. Requested directly:
+  # "it would be better if we have the ai to check our justification during
+  # reviewing itself". JustificationLint already runs on every keystroke for
+  # free; this is the paid second opinion, so it is on demand only.
+  def check_draft_justification
+    # Deliberately not `authorize`: Pundit's failure handler redirects to an HTML
+    # page, and a fetch() follows that redirect and then chokes parsing HTML as
+    # JSON — which surfaces to the reviewer as a generic "request failed" with no
+    # hint that it was a permissions problem.
+    unless policy(@project).review?
+      return render json: {
+        result: { "overall" => "error",
+                  "message" => "You don't have review permission for #{@project.review_tier.to_s.tr('_', ' ')}, so the audit can't run." }
+      }, status: :forbidden
+    end
+
+    result = AiRequirementsChecker.audit_justification(
+      text: params[:justification].to_s,
+      hours: params[:approved_hours],
+      project: @project
+    )
+    audit!("project.draft_justification_ai_check", target: @project, metadata: { overall: result["overall"] })
+    render json: { result: result }
+  rescue AiRequirementsChecker::Error => e
+    render json: { result: { "overall" => "error", "message" => e.message } }
+  rescue StandardError => e
+    # A timeout or a malformed model response should say so, not 500 into the
+    # frontend's catch-all.
+    Rails.logger.error("[JustificationAudit] project=#{@project&.id.inspect} #{e.class}: #{e.message}")
+    Sentry.capture_exception(e) if defined?(Sentry)
+    render json: { result: { "overall" => "error", "message" => "The audit hit an unexpected error (#{e.class}). Try again." } },
+           status: :internal_server_error
   end
 
   REQUIREMENTS_CHECKER_DECISIONS = %w[requirements_met return].freeze
@@ -401,6 +452,10 @@ class Admin::ProjectsController < Admin::ApplicationController
           redirect_to admin_project_path(@project), alert: error
           return
         end
+        if (error = fine_guard_reason(@project, params))
+          redirect_to admin_review_path(@project), alert: error
+          return
+        end
         capped = capped_override_hours(@project, params[:override_hours])
         approved_hours = capped || @project.devlog_hours
         justification = JustificationTemplate.render_for_project(
@@ -412,6 +467,7 @@ class Admin::ProjectsController < Admin::ApplicationController
         )
         cascade_target = @project.build_review? ? @project.linked_project : nil
         payout_shares = nil
+        subproject_bonuses = []
         Project.transaction do
           @project.update!(
             status: :approved,
@@ -441,6 +497,7 @@ class Admin::ProjectsController < Admin::ApplicationController
             @project.update_column(:coins_awarded, @project.computed_coins)
           end
           cascade_target&.update!(built_at: Time.current)
+          subproject_bonuses = SubprojectBonus.award_for(@project, actor: current_user)
         end
         end_active_review_session(decision: "approved")
         audit!("project.approved", target: @project, metadata: {
@@ -450,8 +507,10 @@ class Admin::ProjectsController < Admin::ApplicationController
           build_review: @project.build_review,
           checklist: ReviewChecklist.keys_for(@project),
           justification: justification,
+          duplicate_acknowledgement: params[:duplicate_acknowledgement].presence,
           approved_hours: approved_hours.to_f,
           coins_awarded: @project.coins_awarded.to_f,
+          subproject_bonus: subproject_bonuses.any? ? subproject_bonuses.sum(&:amount).to_f : nil,
           member_breakdown: payout_shares&.map { |s|
             { user_id: s.user.id, display_name: s.user.display_name, hours: s.hours, coins: s.coins,
               streak_multiplier: s.streak_multiplier, guild_multiplier: s.guild_multiplier }
@@ -721,7 +780,11 @@ class Admin::ProjectsController < Admin::ApplicationController
       client.chat_postMessage(channel: channel, thread_ts: response["ts"], text: "Project: #{project_url}")
     end
 
-    audit!("project.checkpoint_message_sent", target: @project, metadata: { user_slack_id: user_slack_id })
+    audit!(
+      "project.checkpoint_message_sent",
+      target: @project,
+      metadata: { user_slack_id: user_slack_id, channel_id: channel, message_ts: response["ts"] }
+    )
     redirect_back fallback_location: admin_review_path(@project), notice: "Checkpoint message sent."
   rescue Slack::Web::Api::Errors::SlackError => e
     redirect_back fallback_location: admin_review_path(@project), alert: "Slack error: #{e.message}"
@@ -801,6 +864,113 @@ class Admin::ProjectsController < Admin::ApplicationController
     true
   end
 
+  # Blocks approvals that would earn Forge a fine. These mirror the live hints in
+  # the review UI, but the UI is only a hint — this is the enforcement, so a
+  # stale page or a hand-crafted request cannot get past it.
+  #
+  # Every branch here corresponds to a fine Forge actually received: self-review
+  # ("please do not review your own projects"), double-dipping (four fines for
+  # repos already submitted to Blueprint/Stasis), a dead build proof link (seven
+  # fines for "not a valid demo link"), and unjustified hours (eight fines).
+  def fine_guard_reason(project, params)
+    return "You cannot approve your own project — ask another reviewer." if project.user_id == current_user.id
+
+    if (dupe = duplicate_block_reason(project, params))
+      return dupe
+    end
+
+    if (deflation = journal_deflation_reason(project, params))
+      return deflation
+    end
+
+    issues = JustificationLint.run(
+      time_summary: params[:time_summary],
+      technical_features: params[:technical_features],
+      evidence: params[:evidence],
+      assessment: params[:reasoning].presence || params[:feedback],
+      additional: params[:additional_justification],
+      deflation_reason: params[:override_hours_justification],
+      claimed_hours: project.devlog_hours,
+      approved_hours: capped_override_hours(project, params[:override_hours]) || project.devlog_hours,
+      journal_only: project.devlog_mode.to_s != "git",
+      uses_ai: project.uses_ai,
+      has_lapse: project.devlogs.any? { |d| d.lapse_urls.any? },
+      red_flags: project.red_flags || []
+    )
+    blocking = issues.select(&:blocking?)
+    return nil if blocking.empty?
+
+    "Justification would get us fined — #{blocking.size} issue#{'s' if blocking.size != 1} to fix: #{blocking.first(3).map(&:message).join(' ')}"
+  end
+
+  # Hours are now approved per journal entry, so the aggregate reason string is
+  # composed rather than typed. That means JustificationLint's length check on it
+  # passes even when every individual reason is blank — the per-entry rule has to
+  # be enforced here on the entries themselves.
+  #
+  # Also re-checks that the submitted total matches the sum of the entries. A
+  # justification disagreeing with the submitted number is its own fine:
+  # "Justification says deflated to 5.6 hours but Unified DB has 6.6 hours".
+  MIN_DEFLATION_REASON = 10
+
+  def journal_deflation_reason(project, params)
+    rows = parse_journal_deflations(params[:journal_deflations])
+    return nil if rows.nil?
+
+    claimed_by_id = project.devlogs.to_h { |d| [ d.id, d.parsed_hours.to_f ] }
+    unexplained = 0
+    total = 0.0
+
+    rows.each do |row|
+      claimed = claimed_by_id[row[:devlog_id]]
+      next if claimed.nil?
+
+      approved = row[:approved_hours].clamp(0.0, claimed)
+      total += approved
+      unexplained += 1 if approved < claimed - 0.001 && row[:reason].length < MIN_DEFLATION_REASON
+    end
+
+    if unexplained.positive?
+      return "#{unexplained} deflated journal entr#{unexplained == 1 ? 'y needs' : 'ies need'} a reason before you can approve."
+    end
+
+    submitted = capped_override_hours(project, params[:override_hours]) || project.devlog_hours
+    return nil if (submitted.to_f - total).abs <= 0.05
+
+    "The hours submitted (#{submitted.to_f.round(2)}h) do not match the per-entry approvals (#{total.round(2)}h). Reload the review and try again."
+  end
+
+  def parse_journal_deflations(raw)
+    return nil if raw.blank?
+
+    parsed = JSON.parse(raw)
+    return nil unless parsed.is_a?(Array)
+
+    parsed.filter_map do |row|
+      next unless row.is_a?(Hash)
+
+      id = Integer(row["devlog_id"], exception: false)
+      next if id.nil?
+
+      { devlog_id: id, approved_hours: row["approved_hours"].to_f, reason: row["reason"].to_s.strip }
+    end
+  rescue JSON::ParserError
+    nil
+  end
+
+  # A duplicate is not always disqualifying (design/build pairs and genuine
+  # updates share a repo), so the reviewer can proceed by acknowledging it in
+  # writing — which then lands in the justification and the audit log.
+  def duplicate_block_reason(project, params)
+    scan = DuplicateScan.run(project)
+    return nil unless scan["verdict"] == "blocked"
+    return nil if params[:duplicate_acknowledgement].to_s.strip.length >= 20
+
+    programs = scan["unified"].map { |r| r["program"] }.compact.uniq
+    where = programs.any? ? programs.join(", ") : "another Forge project"
+    "This repo is already submitted to #{where}. Explain in the duplicate box why this is not double-dipping (20+ characters) before approving."
+  end
+
   def justification_fields(reasoning:, feedback:)
     {
       time_summary: params[:time_summary],
@@ -808,7 +978,8 @@ class Admin::ProjectsController < Admin::ApplicationController
       evidence: params[:evidence],
       assessment: reasoning.presence || feedback.to_s,
       additional_justification: params[:additional_justification],
-      deflation_reason: params[:override_hours_justification]
+      deflation_reason: params[:override_hours_justification],
+      duplicate_acknowledgement: params[:duplicate_acknowledgement]
     }
   end
 
@@ -940,7 +1111,7 @@ class Admin::ProjectsController < Admin::ApplicationController
       discarded_at: project.discarded_at&.strftime("%b %d, %Y"),
       pitch_text: project.pitch_text,
       from_slack: project.slack_message_ts.present?,
-      slack_url: project.slack_channel_id.present? && project.slack_message_ts.present? ? "https://hackclub.slack.com/archives/#{project.slack_channel_id}/p#{project.slack_message_ts.to_s.delete('.')}" : nil,
+      slack_url: project.slack_thread_url,
       tier: project.tier,
       budget: project.budget,
       cover_image_url: project.cover_image_url,
@@ -958,6 +1129,8 @@ class Admin::ProjectsController < Admin::ApplicationController
       build_proof_url: project.build_proof_url,
       build_review: project.build_review,
       linked_project: project.linked_project ? { id: project.linked_project.id, name: project.linked_project.name } : nil,
+      parent_project: project.parent_project ? { id: project.parent_project.id, name: project.parent_project.name, tier: project.parent_project.tier, status: project.parent_project.status } : nil,
+      subprojects: project.subprojects.kept.order(:created_at).map { |sub| { id: sub.id, name: sub.name, tier: sub.tier, status: sub.status } },
       user_id: project.user_id,
       user_display_name: project.user.display_name,
       user_email: project.user.email,
@@ -987,9 +1160,10 @@ class Admin::ProjectsController < Admin::ApplicationController
       content: devlog.content,
       time_spent: devlog.time_spent,
       time_hours: devlog.time_hours&.to_f,
-      lapse_url: devlog.lapse_url,
+      lapse_urls: devlog.lapse_urls,
       created_at: devlog.created_at.strftime("%b %d, %Y"),
       meets_requirements: devlog.meets_submission_requirements?,
+      content_lost: devlog.content_lost,
       validation: {
         content_length: details[:content_length],
         min_content_length: details[:min_content_length],

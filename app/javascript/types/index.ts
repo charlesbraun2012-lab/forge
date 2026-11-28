@@ -51,6 +51,7 @@ export type ProjectStatus =
   | 'approved'
   | 'returned'
   | 'rejected'
+  | 'pitch_draft'
   | 'pitch_approved'
   | 'pitch_pending'
 
@@ -78,12 +79,20 @@ export interface LinkedProjectSummary {
   name: string
 }
 
+export interface SubprojectSummary {
+  id: number
+  name: string
+  tier: ProjectTier
+  status: ProjectStatus
+}
+
 export interface ProjectMember {
   id: number
   display_name: string
   avatar: string
   is_owner: boolean
   collaborator_id: number | null
+  hackatime_projects: string[]
 }
 
 export interface ProjectPayout {
@@ -102,6 +111,7 @@ export interface ProjectDetail {
   tags: string[]
   repo_link: string | null
   journal_branch: string | null
+  journal_parse_failed: boolean
   status: ProjectStatus
   devlog_mode: 'website' | 'git' | null
   review_feedback: string | null
@@ -111,12 +121,16 @@ export interface ProjectDetail {
   tier: ProjectTier
   coin_rate: number
   payout: ProjectPayout | null
+  stowed_subproject_coins: { coins: number; count: number } | null
   from_slack: boolean
+  macondo_import: MacondoImport | null
   cover_image_url: string | null
   built_at: string | null
   build_proof_url: string | null
   build_review: boolean
   linked_project: LinkedProjectSummary | null
+  parent_project: (LinkedProjectSummary & { coin_rate: number; approved: boolean }) | null
+  subprojects: SubprojectSummary[]
   airtable_sent: boolean
   hca_address_portal_url: string
   user_id: number
@@ -133,6 +147,13 @@ export interface ProjectDetail {
 
 export type ProjectTier = 'tier_1' | 'tier_2' | 'tier_3' | 'tier_4' | 'tier_build_review'
 
+export interface MacondoImport {
+  url: string
+  tier: number | null
+  confirmed: boolean
+  selectable_tiers: ProjectTier[]
+}
+
 export interface ProjectForm {
   id?: number
   name: string
@@ -143,6 +164,7 @@ export interface ProjectForm {
   devlog_mode?: string | null
   build_review?: boolean
   linked_project_id?: number | null
+  parent_project_id?: number | null
   uses_ai: boolean
   ai_usage: string
   hackatime_projects?: string[]
@@ -179,6 +201,7 @@ export interface AdminUserDetail {
   ban_reason: string | null
   shop_unlocked: boolean
   maintenance_bypass: boolean
+  nda_bypass: boolean
   verification_status: string | null
   bypass_idv: boolean
   idv_verified: boolean
@@ -244,9 +267,10 @@ export interface AdminDevlog {
   content: string
   time_spent: string | null
   time_hours: number | null
-  lapse_url: string | null
+  lapse_urls: string[]
   created_at: string
   meets_requirements: boolean
+  content_lost: boolean
   validation: {
     content_length: number
     min_content_length: number
@@ -290,6 +314,8 @@ export interface AdminProjectDetail {
   build_proof_url: string | null
   build_review: boolean
   linked_project: LinkedProjectSummary | null
+  parent_project: SubprojectSummary | null
+  subprojects: SubprojectSummary[]
   is_discarded: boolean
   discarded_at: string | null
   user_id: number

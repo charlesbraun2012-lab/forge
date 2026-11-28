@@ -1,5 +1,9 @@
 class Admin::MetricsController < Admin::ApplicationController
+  before_action :require_metrics_permission!
+
   COIN_USD_VALUE = 1.0
+  TOP_COIN_HOLDERS_LIMIT = 100
+  DEVLOG_DAY = "COALESCE(devlogs.entry_date, DATE(devlogs.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York'))".freeze
 
   def index
     days = (params[:days].presence || 30).to_i.clamp(7, 180)
@@ -21,12 +25,14 @@ class Admin::MetricsController < Admin::ApplicationController
     active_now = User.kept.where("last_seen_at > ?", 5.minutes.ago).count
     avg_dau = totals.size.positive? ? (totals.sum.to_f / totals.size).round(1) : 0
 
-    hours_by_day = Devlog
+    devlogs_in_range = Devlog
       .unscope(:order)
       .joins(:project)
       .where(projects: { shadow_banned: false })
-      .where(devlogs: { created_at: start_date.beginning_of_day..today.end_of_day })
-      .group(Arel.sql("DATE(devlogs.created_at)"))
+      .where("#{DEVLOG_DAY} BETWEEN ? AND ?", start_date, today)
+
+    hours_by_day = devlogs_in_range
+      .group(Arel.sql(DEVLOG_DAY))
       .sum(:time_hours)
       .transform_keys { |k| k.is_a?(String) ? Date.parse(k) : k }
 
@@ -37,11 +43,7 @@ class Admin::MetricsController < Admin::ApplicationController
     hours_range_total = daily_hours.sum { |d| d[:hours] }
     avg_hours_per_day = daily_hours.size.positive? ? (hours_range_total / daily_hours.size).round(1) : 0
 
-    builders_in_range = Devlog
-      .joins(:project)
-      .where(projects: { shadow_banned: false })
-      .where(devlogs: { created_at: start_date.beginning_of_day..today.end_of_day })
-      .distinct.count(:user_id)
+    builders_in_range = devlogs_in_range.distinct.count(:user_id)
     avg_hours_per_person = builders_in_range.positive? ? (hours_range_total / builders_in_range).round(1) : 0
 
     approved_hours_range = Project.kept.approved.not_shadow_banned
@@ -64,6 +66,24 @@ class Admin::MetricsController < Admin::ApplicationController
       { date: d[:date], label: d[:label], cumulative: running_hours }
     end
     days_to_goal = hours_goal_remaining > 0 && avg_hours_per_day.positive? ? (hours_goal_remaining / avg_hours_per_day).ceil : 0
+
+    submissions_in_range = AuditEvent
+      .for_action("project.submitted_for_review")
+      .where(target_type: "Project", created_at: start_date.beginning_of_day..today.end_of_day)
+      .where(target_id: Project.kept.not_shadow_banned.select(:id))
+
+    submissions_by_day = submissions_in_range
+      .group(Arel.sql("DATE(audit_events.created_at)"))
+      .count
+      .transform_keys { |k| k.is_a?(String) ? Date.parse(k) : k }
+
+    daily_submissions = (start_date..today).map do |d|
+      { date: d.strftime("%Y-%m-%d"), label: d.strftime("%b %d"), count: submissions_by_day[d] || 0 }
+    end
+    submissions_today = submissions_by_day[today] || 0
+    submissions_range_total = daily_submissions.sum { |d| d[:count] }
+    avg_submissions_per_day = daily_submissions.size.positive? ? (submissions_range_total.to_f / daily_submissions.size).round(1) : 0
+    submissions_unique_projects = submissions_in_range.distinct.count(:target_id)
 
     streaks = StreakDay.streak_counting.joins(:user).where(date: (today - 1)..today).distinct.pluck(:user_id).map do |uid|
       User.find(uid).current_streak
@@ -111,21 +131,17 @@ class Admin::MetricsController < Admin::ApplicationController
     total_coins_all = tier_breakdown.sum { |t| t[:total_coins] }
     avg_coins_per_hour = total_hours_all.positive? ? (total_coins_all / total_hours_all).round(2) : 0
 
-    kept_user_ids = User.kept.select(:id)
-    balance_earned = Project.kept.approved
-      .where.not(id: ProjectPayout.select(:project_id))
-      .where(user_id: kept_user_ids)
-      .includes(:devlogs, :user)
-      .sum(&:coins_earned) +
-      ProjectPayout.joins(:project).merge(Project.kept).where(user_id: kept_user_ids).sum(:coins).to_f
-    balance_adjustments = CoinAdjustment.where(user_id: kept_user_ids).sum(:amount).to_f
-    balance_spent = Order.where(status: %i[pending approved fulfilled], user_id: kept_user_ids).sum(:coin_cost).to_f
+    earned_by_user, adjusted_by_user, spent_by_user = coin_totals_by_user
+    balance_earned = earned_by_user.values.sum
+    balance_adjustments = adjusted_by_user.values.sum
+    balance_spent = spent_by_user.values.sum
     coins_in_accounts = {
       earned: balance_earned.round(2),
       adjustments: balance_adjustments.round(2),
       spent: balance_spent.round(2),
       balance: (balance_earned + balance_adjustments - balance_spent).round(2)
     }
+    top_holders = top_coin_holders(earned_by_user, adjusted_by_user, spent_by_user)
 
     approved_referrals_count = Referral.approved.count
     referral_per_unit = Referral::PAYOUT_AMOUNT + Referral::PRIZE_POOL_CONTRIBUTION
@@ -184,7 +200,8 @@ class Admin::MetricsController < Admin::ApplicationController
       coin_value_usd: shop_coin_value_usd,
       item_cost_usd: shop_item_cost_usd,
       margin_usd: (shop_coin_value_usd - shop_item_cost_usd).round(2),
-      orders_count: fulfilled_shop_orders.count
+      orders_count: fulfilled_shop_orders.count,
+      frozen_cards_count: Order.where.not(hcb_card_frozen_at: nil).distinct.count(:hcb_grant_link)
     }
 
     render inertia: "Admin/Metrics/Index", props: {
@@ -204,6 +221,13 @@ class Admin::MetricsController < Admin::ApplicationController
       },
       daily: daily,
       daily_hours: daily_hours,
+      daily_submissions: daily_submissions,
+      submissions: {
+        today: submissions_today,
+        range_total: submissions_range_total,
+        avg_per_day: avg_submissions_per_day,
+        unique_projects: submissions_unique_projects
+      },
       hours_goal: {
         target: hours_goal_target,
         total_logged: total_hours_logged,
@@ -235,6 +259,7 @@ class Admin::MetricsController < Admin::ApplicationController
         grand_total: (total_coins_all + referral_economy[:total_coins] + reel_economy[:total_coins]).round(2),
         in_accounts: coins_in_accounts
       },
+      top_coin_holders: top_holders,
       referral_economy: referral_economy,
       reel_economy: reel_economy,
       location_distribution: location_distribution,
@@ -245,6 +270,56 @@ class Admin::MetricsController < Admin::ApplicationController
   end
 
   private
+
+  def require_metrics_permission!
+    require_permission!("metrics")
+  end
+
+  def coin_totals_by_user
+    kept_user_ids = User.kept.select(:id)
+
+    earned = Hash.new(0.0)
+    Project.kept.approved
+      .where.not(id: ProjectPayout.select(:project_id))
+      .where(user_id: kept_user_ids)
+      .includes(:devlogs, :user)
+      .each { |project| earned[project.user_id] += project.coins_earned }
+    ProjectPayout.joins(:project).merge(Project.kept)
+      .where(user_id: kept_user_ids)
+      .group(:user_id)
+      .sum(:coins)
+      .each { |user_id, coins| earned[user_id] += coins.to_f }
+
+    adjusted = CoinAdjustment.where(user_id: kept_user_ids).group(:user_id).sum(:amount).transform_values(&:to_f)
+    spent = Order.where(status: %i[pending approved fulfilled], user_id: kept_user_ids)
+      .group(:user_id).sum(:coin_cost).transform_values(&:to_f)
+
+    [ earned, adjusted, spent ]
+  end
+
+  def top_coin_holders(earned, adjusted, spent, limit: TOP_COIN_HOLDERS_LIMIT)
+    balances = (earned.keys + adjusted.keys + spent.keys).uniq.to_h do |user_id|
+      [ user_id, (earned[user_id].to_f + adjusted[user_id].to_f - spent[user_id].to_f).round(2) ]
+    end
+
+    ranked = balances.sort_by { |user_id, balance| [ -balance, user_id ] }.first(limit)
+    users = User.kept.where(id: ranked.map(&:first)).index_by(&:id)
+
+    ranked.filter_map do |user_id, balance|
+      user = users[user_id]
+      next unless user
+
+      {
+        id: user.id,
+        display_name: user.display_name,
+        avatar: user.avatar,
+        balance: balance,
+        earned: earned[user_id].to_f.round(2),
+        adjusted: adjusted[user_id].to_f.round(2),
+        spent: spent[user_id].to_f.round(2)
+      }
+    end
+  end
 
   # Review throughput for completed reviews in the given window:
   #   - avg_active_seconds:    heartbeat-measured hands-on review time per review

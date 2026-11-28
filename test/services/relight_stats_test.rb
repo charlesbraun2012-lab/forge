@@ -34,6 +34,26 @@ class RelightStatsTest < ActiveSupport::TestCase
     assert_not props.key?(:goal_hours)
   end
 
+  test "relight_forge flag declares the forge fully relit" do
+    user = make_user
+    make_devlog(user, hours: 100)
+    assert_equal 0.67, RelightStats.new.shared_props[:percent]
+
+    FeatureFlag.create!(name: "relight_forge", enabled: true)
+
+    props = RelightStats.new.shared_props
+    assert_equal 100.0, props[:percent]
+    assert props[:milestones].all? { |m| m[:reached] }
+  end
+
+  test "relight_forge flag leaves personal hours untouched" do
+    user = make_user
+    make_devlog(user, hours: 100)
+    FeatureFlag.create!(name: "relight_forge", enabled: true)
+
+    assert_equal 100.0, RelightStats.personal_hours(user)
+  end
+
   test "milestones flag reached thresholds" do
     user = make_user
     make_devlog(user, hours: 1_200)
@@ -93,6 +113,17 @@ class RelightStatsTest < ActiveSupport::TestCase
     make_devlog(user, hours: 3)
     make_devlog(user, hours: 2, created_at: RelightStats::END_AT + 1.day)
     make_devlog(other, hours: 10)
+
+    assert_equal 3.0, RelightStats.personal_hours(user)
+  end
+
+  test "personal hours ignores devlogs on projects the forge total excludes" do
+    user = make_user
+    make_devlog(user, hours: 3)
+    make_devlog(user, hours: 7, project_attrs: { hidden: true })
+    make_devlog(user, hours: 9, project_attrs: { shadow_banned: true })
+    make_devlog(user, hours: 11, project_attrs: { discarded_at: Time.current })
+    make_devlog(user, hours: 13, project_attrs: { status: :rejected })
 
     assert_equal 3.0, RelightStats.personal_hours(user)
   end

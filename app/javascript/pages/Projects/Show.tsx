@@ -8,6 +8,10 @@ import type { ProjectDetail, ProjectMember, ProjectStatus, SharedProps } from '@
 import { formatCoinRate } from '@/lib/tiers'
 import ReviewTimeline, { type ReviewEvent } from '@/components/ReviewTimeline'
 import HackatimePicker from '@/components/HackatimePicker'
+import CoverImageCropper, { type CropRegion } from '@/components/CoverImageCropper'
+import LapseUrlsInput from '@/components/LapseUrlsInput'
+import TimeSpentHint from '@/components/TimeSpentHint'
+import MacondoImportPrompt from '@/components/MacondoImportPrompt'
 
 function isSafeUrl(url: string | null): boolean {
   if (!url) return false
@@ -101,13 +105,14 @@ interface DevlogEntry {
   content: string
   time_spent: string | null
   time_hours: number | null
-  lapse_url: string | null
+  lapse_urls: string[]
   created_at: string
   user_id: number
   user_display_name: string
   user_avatar: string
   can_edit: boolean
   meets_requirements: boolean
+  content_lost: boolean
   validation: {
     content_length: number
     min_content_length: number
@@ -115,6 +120,12 @@ interface DevlogEntry {
     meets_length_requirement: boolean
     meets_image_requirement: boolean
   }
+}
+
+interface UnmatchedLapseLink {
+  id: number
+  title: string
+  lapse_url: string
 }
 
 interface PendingInvite {
@@ -294,6 +305,7 @@ const statusConfig: Record<ProjectStatus, { label: string; bg: string; text: str
   approved: { label: 'Approved', bg: 'bg-emerald-500/10', text: 'text-emerald-400', icon: 'check_circle' },
   returned: { label: 'Returned', bg: 'bg-orange-500/10', text: 'text-orange-400', icon: 'undo' },
   rejected: { label: 'Rejected', bg: 'bg-red-500/10', text: 'text-red-400', icon: 'cancel' },
+  pitch_draft: { label: 'Pitch Draft', bg: 'bg-stone-500/10', text: 'text-stone-400', icon: 'edit_note' },
   pitch_approved: { label: 'Pitch Approved', bg: 'bg-emerald-500/10', text: 'text-emerald-400', icon: 'check_circle' },
   pitch_pending: { label: 'Pitch Under Review', bg: 'bg-amber-500/10', text: 'text-amber-400', icon: 'schedule' },
 }
@@ -307,6 +319,7 @@ export default function ProjectsShow({
   is_admin_view,
   pending_invites,
   hackatime_enabled,
+  orphaned_lapse_links = [],
 }: {
   project: ProjectDetail
   devlogs: DevlogEntry[]
@@ -319,28 +332,17 @@ export default function ProjectsShow({
     give_kudos: boolean
     create_devlog: boolean
     manage_team: boolean
+    create_subproject: boolean
     leave: boolean
+    confirm_macondo_tier: boolean
+    view_rejected_devlogs: boolean
   }
   is_admin_view: boolean
   pending_invites: PendingInvite[]
   hackatime_enabled?: boolean
+  orphaned_lapse_links?: UnmatchedLapseLink[]
 }) {
   const [kudoContent, setKudoContent] = useState('')
-  const [hackatimeSelection, setHackatimeSelection] = useState<string[]>(project.hackatime_projects ?? [])
-  const [savingHackatime, setSavingHackatime] = useState(false)
-  const linkedHackatime = project.hackatime_projects ?? []
-  const hackatimeChanged =
-    hackatimeSelection.length !== linkedHackatime.length ||
-    hackatimeSelection.some((name) => !linkedHackatime.includes(name))
-
-  function saveHackatimeProjects() {
-    setSavingHackatime(true)
-    router.patch(
-      `/projects/${project.id}`,
-      { project: { hackatime_projects: hackatimeSelection.length > 0 ? hackatimeSelection : [''] } },
-      { preserveScroll: true, onFinish: () => setSavingHackatime(false) },
-    )
-  }
   const [devlogOrder, setDevlogOrder] = useState<'newest' | 'oldest'>('newest')
 
   useEffect(() => {
@@ -377,6 +379,8 @@ export default function ProjectsShow({
   const [editingBranch, setEditingBranch] = useState(false)
   const [branchDraft, setBranchDraft] = useState(project.journal_branch || '')
   const [uploadingCover, setUploadingCover] = useState(false)
+  const [croppingCover, setCroppingCover] = useState(false)
+  const [savingCrop, setSavingCrop] = useState(false)
   const [editingSubtitle, setEditingSubtitle] = useState(false)
   const [subtitleDraft, setSubtitleDraft] = useState(project.subtitle || '')
   const [devlogValidationErrors, setDevlogValidationErrors] = useState<string[]>([])
@@ -388,7 +392,7 @@ export default function ProjectsShow({
     title: '',
     content: '',
     time_spent: '',
-    lapse_url: '',
+    lapse_urls: [] as string[],
   })
 
   const devlogDraftKey = `forge:devlog-draft:${project.id}`
@@ -403,9 +407,9 @@ export default function ProjectsShow({
           title: draft.title || '',
           content: draft.content || '',
           time_spent: draft.time_spent || '',
-          lapse_url: draft.lapse_url || '',
+          lapse_urls: Array.isArray(draft.lapse_urls) ? draft.lapse_urls : [],
         }
-        if (next.title || next.content || next.time_spent || next.lapse_url) {
+        if (next.title || next.content || next.time_spent || next.lapse_urls.some(Boolean)) {
           devlogForm.setData(next)
           setShowDevlogForm(true)
         }
@@ -419,7 +423,7 @@ export default function ProjectsShow({
     if (!devlogDraftRestored.current) return
     const d = devlogForm.data
     try {
-      if (d.title || d.content || d.time_spent || d.lapse_url) {
+      if (d.title || d.content || d.time_spent || d.lapse_urls.some(Boolean)) {
         localStorage.setItem(devlogDraftKey, JSON.stringify(d))
       } else {
         localStorage.removeItem(devlogDraftKey)
@@ -433,7 +437,7 @@ export default function ProjectsShow({
     title: '',
     content: '',
     time_spent: '',
-    lapse_url: '',
+    lapse_urls: [] as string[],
   })
 
   function startEditDevlog(entry: DevlogEntry) {
@@ -442,7 +446,7 @@ export default function ProjectsShow({
       title: entry.title,
       content: entry.content,
       time_spent: entry.time_spent || '',
-      lapse_url: entry.lapse_url || '',
+      lapse_urls: entry.lapse_urls,
     })
   }
 
@@ -462,23 +466,81 @@ export default function ProjectsShow({
     })
   }
 
+  const [editingLapseId, setEditingLapseId] = useState<number | null>(null)
+  const lapseForm = useForm({ lapse_urls: [] as string[] })
+
+  function startEditLapse(entry: DevlogEntry) {
+    setEditingLapseId(entry.id)
+    lapseForm.setData('lapse_urls', entry.lapse_urls)
+  }
+
+  function cancelEditLapse() {
+    setEditingLapseId(null)
+    lapseForm.reset()
+  }
+
+  function submitEditLapse(e: React.FormEvent, id: number) {
+    e.preventDefault()
+    lapseForm.patch(`/projects/${project.id}/devlogs/${id}`, {
+      preserveScroll: true,
+      onSuccess: () => {
+        setEditingLapseId(null)
+        lapseForm.reset()
+      },
+    })
+  }
+
+  function useUnmatchedLapseLink(linkId: number, devlogId: number) {
+    router.patch(
+      `/projects/${project.id}/orphaned_lapse_links/${linkId}/relink`,
+      { devlog_id: devlogId },
+      {
+        preserveScroll: true,
+        onSuccess: () => {
+          setEditingLapseId(null)
+          lapseForm.reset()
+          setEditingDevlogId(null)
+          editDevlogForm.reset()
+        },
+      },
+    )
+  }
+
+  function deleteUnmatchedLapseLink(linkId: number) {
+    router.delete(`/projects/${project.id}/orphaned_lapse_links/${linkId}`, { preserveScroll: true })
+  }
+
   function uploadCoverImage(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
     setUploadingCover(true)
-    const formData = new FormData()
-    formData.append('cover_image', file)
-    const csrfToken = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content
-    fetch(`/projects/${project.id}/upload_cover_image`, {
-      method: 'POST',
-      headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
-      body: formData,
-    })
-      .then(() => {
-        setUploadingCover(false)
-        router.reload()
-      })
-      .catch(() => setUploadingCover(false))
+    router.post(
+      `/projects/${project.id}/upload_cover_image`,
+      { cover_image: file },
+      {
+        forceFormData: true,
+        preserveScroll: true,
+        onFinish: () => {
+          setUploadingCover(false)
+          e.target.value = ''
+        },
+      },
+    )
+  }
+
+  function cropCoverImage(crop: CropRegion) {
+    setSavingCrop(true)
+    router.post(
+      `/projects/${project.id}/crop_cover_image`,
+      { crop },
+      {
+        preserveScroll: true,
+        onFinish: () => {
+          setSavingCrop(false)
+          setCroppingCover(false)
+        },
+      },
+    )
   }
 
   function deleteProject() {
@@ -667,12 +729,25 @@ export default function ProjectsShow({
   const isWebMode = project.devlog_mode === 'website'
   const canLog = isBuildingPhase
   const needsDevlogChoice = canLog && !project.devlog_mode && can.update
-  const showGitDevlog = canLog && isGitMode
-  const showWebDevlog = canLog && isWebMode
+  const canViewDevlogs = canLog || (can.view_rejected_devlogs && devlogs.length > 0)
+  const showGitDevlog = canViewDevlogs && isGitMode
+  const showWebDevlog = canViewDevlogs && isWebMode
   const showCoverUpload = can.update && canLog
   const isPitchReturn = isReturned && !isNormalTier && project.from_slack && devlogs.length === 0
 
   const totalHours = Math.round(devlogs.reduce((sum, entry) => sum + (entry.time_hours ?? 0), 0) * 10) / 10
+  const parentProject = project.parent_project
+  const stowedFactor =
+    parentProject && project.coin_rate > 0 ? Math.max(0, parentProject.coin_rate / project.coin_rate - 1) : 0
+  const stowedLabel = parentProject
+    ? parentProject.approved
+      ? `topped up from ${parentProject.name}`
+      : `stowed until ${parentProject.name} ships`
+    : ''
+  const stowedFromSubprojects = project.stowed_subproject_coins
+  const stowedFromSubprojectsLabel = stowedFromSubprojects
+    ? `stowed from ${stowedFromSubprojects.count} ${stowedFromSubprojects.count === 1 ? 'subproject' : 'subprojects'}, paid when ${project.status === 'approved' ? 'they are approved' : 'this ships'}`
+    : ''
 
   const sortedDevlogs = useMemo(() => {
     return [...devlogs].sort((a, b) => {
@@ -684,8 +759,36 @@ export default function ProjectsShow({
   const isStaff = !!sharedProps.auth.user?.is_staff
   const reelsEnabled = !!sharedProps.reels_enabled
 
+  const selfCollaborator = project.members.find((m) => !m.is_owner && m.id === sharedProps.auth.user?.id)
+  const canEditHackatime = !!selfCollaborator || can.update
+  const linkedHackatime = (selfCollaborator ? selfCollaborator.hackatime_projects : project.hackatime_projects) ?? []
+  const hackatimeMembers = project.members.filter((m) => m.hackatime_projects.length > 0)
+  const [hackatimeSelection, setHackatimeSelection] = useState<string[]>(linkedHackatime)
+  const [savingHackatime, setSavingHackatime] = useState(false)
+  const hackatimeChanged =
+    hackatimeSelection.length !== linkedHackatime.length ||
+    hackatimeSelection.some((name) => !linkedHackatime.includes(name))
+
+  function saveHackatimeProjects() {
+    setSavingHackatime(true)
+    const hackatime_projects = hackatimeSelection.length > 0 ? hackatimeSelection : ['']
+    const options = { preserveScroll: true, onFinish: () => setSavingHackatime(false) }
+    if (selfCollaborator) {
+      router.patch(
+        `/projects/${project.id}/collaborators/${selfCollaborator.collaborator_id}`,
+        { collaborator: { hackatime_projects } },
+        options,
+      )
+    } else {
+      router.patch(`/projects/${project.id}`, { project: { hackatime_projects } }, options)
+    }
+  }
+
   return (
     <div className="p-5 md:p-12 max-w-[1400px] mx-auto">
+      {can.confirm_macondo_tier && project.macondo_import && (
+        <MacondoImportPrompt projectId={project.id} macondoImport={project.macondo_import} />
+      )}
       {is_admin_view && (
         <div className="mb-6 border border-amber-500/40 bg-amber-500/10 px-5 py-3 flex items-center gap-3 flex-wrap">
           <span className="material-symbols-outlined text-amber-400">shield_person</span>
@@ -711,17 +814,26 @@ export default function ProjectsShow({
           <div className="relative group">
             <img src={project.cover_image_url} alt={project.name} className="w-full max-h-[320px] object-cover" />
             {showCoverUpload && (
-              <label className="absolute top-3 right-3 bg-black/70 hover:bg-black/90 text-white px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.15em] flex items-center gap-2 cursor-pointer transition-all opacity-0 group-hover:opacity-100">
-                <span className="material-symbols-outlined text-sm">upload</span>
-                {uploadingCover ? 'Uploading...' : 'Replace'}
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={uploadCoverImage}
-                  className="hidden"
-                  disabled={uploadingCover}
-                />
-              </label>
+              <div className="absolute top-3 right-3 flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-all">
+                <button
+                  onClick={() => setCroppingCover(true)}
+                  className="bg-black/70 hover:bg-black/90 text-white px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.15em] flex items-center gap-2 cursor-pointer transition-colors"
+                >
+                  <span className="material-symbols-outlined text-sm">crop</span>
+                  Crop
+                </button>
+                <label className="bg-black/70 hover:bg-black/90 text-white px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.15em] flex items-center gap-2 cursor-pointer transition-colors">
+                  <span className="material-symbols-outlined text-sm">upload</span>
+                  {uploadingCover ? 'Uploading...' : 'Replace'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={uploadCoverImage}
+                    className="hidden"
+                    disabled={uploadingCover}
+                  />
+                </label>
+              </div>
             )}
           </div>
         ) : showCoverUpload ? (
@@ -730,7 +842,7 @@ export default function ProjectsShow({
             {uploadingCover ? 'Uploading...' : 'Upload Cover Image'}
             <input
               type="file"
-              accept="image/*"
+              accept="image/png,image/jpeg,image/webp"
               onChange={uploadCoverImage}
               className="hidden"
               disabled={uploadingCover}
@@ -764,6 +876,15 @@ export default function ProjectsShow({
                 For: {project.linked_project.name}
               </Link>
             )}
+            {project.parent_project && (
+              <Link
+                href={`/projects/${project.parent_project.id}`}
+                className="bg-[#ffb595]/10 text-[#ffb595] hover:text-[#ca5924] px-3 py-1 text-[10px] uppercase font-bold tracking-widest flex items-center gap-1.5 transition-colors"
+              >
+                <span className="material-symbols-outlined text-sm">account_tree</span>
+                Subproject of: {project.parent_project.name}
+              </Link>
+            )}
             {project.built_at && (
               <span className="bg-emerald-500/10 text-emerald-400 px-3 py-1 text-[10px] uppercase font-bold tracking-widest flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-sm">verified</span>
@@ -775,6 +896,17 @@ export default function ProjectsShow({
                 <span className="material-symbols-outlined text-sm">auto_awesome</span>
                 Made with AI
               </span>
+            )}
+            {project.macondo_import && (
+              <a
+                href={project.macondo_import.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="bg-sky-500/10 text-sky-300 hover:text-sky-200 px-3 py-1 text-[10px] uppercase font-bold tracking-widest flex items-center gap-1.5 transition-colors"
+              >
+                <span className="material-symbols-outlined text-sm">move_down</span>
+                Project Imported from Macondo
+              </a>
             )}
           </div>
 
@@ -844,19 +976,65 @@ export default function ProjectsShow({
             </div>
           )}
 
-          {project.hackatime_projects && project.hackatime_projects.length > 0 && (
+          {hackatimeMembers.length > 0 && (
             <div className="ghost-border bg-[#1c1b1b] p-4 mb-4 max-w-2xl">
               <p className="text-[10px] uppercase tracking-[0.2em] text-stone-500 font-bold mb-2 flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-sm">schedule</span>
                 Hackatime projects
               </p>
-              <div className="flex flex-wrap gap-2">
-                {project.hackatime_projects.map((name) => (
-                  <span key={name} className="bg-[#0e0e0e] px-2 py-1 text-xs font-bold text-[#ffb595]">
-                    {name}
-                  </span>
+              <div className="space-y-2">
+                {hackatimeMembers.map((member) => (
+                  <div key={member.id}>
+                    {project.members.length > 1 && <p className="text-xs text-stone-500 mb-1">{member.display_name}</p>}
+                    <div className="flex flex-wrap gap-2">
+                      {member.hackatime_projects.map((name) => (
+                        <span key={name} className="bg-[#0e0e0e] px-2 py-1 text-xs font-bold text-[#ffb595]">
+                          {name}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {(project.subprojects.length > 0 || can.create_subproject) && (
+            <div className="ghost-border bg-[#1c1b1b] p-4 mb-4 max-w-2xl">
+              <div className="flex items-center justify-between gap-3 mb-2">
+                <p className="text-[10px] uppercase tracking-[0.2em] text-stone-500 font-bold flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-sm">account_tree</span>
+                  Subprojects
+                </p>
+                {can.create_subproject && (
+                  <Link
+                    href={`/projects/new?parent_project_id=${project.id}`}
+                    className="text-[10px] uppercase tracking-[0.2em] font-bold text-stone-500 hover:text-[#ffb595] transition-colors flex items-center gap-1"
+                  >
+                    <span className="material-symbols-outlined text-sm">add</span>
+                    Add subproject
+                  </Link>
+                )}
+              </div>
+              {project.subprojects.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {project.subprojects.map((sub) => (
+                    <Link
+                      key={sub.id}
+                      href={`/projects/${sub.id}`}
+                      className="bg-[#0e0e0e] px-2 py-1 text-xs font-bold text-[#ffb595] hover:text-[#ca5924] transition-colors"
+                    >
+                      {sub.name}
+                      <span className="text-stone-600 font-normal"> · {statusConfig[sub.status].label}</span>
+                    </Link>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-stone-500">
+                  Split part of this build into its own project. Subprojects are reviewed on their own and topped up to
+                  this project's tier rate once this project is approved.
+                </p>
+              )}
             </div>
           )}
 
@@ -1017,6 +1195,43 @@ export default function ProjectsShow({
             </section>
           )}
 
+          {orphaned_lapse_links.length > 0 && (
+            <section className="mb-8">
+              <div className="ghost-border bg-amber-950/30 border border-amber-700/40 p-4">
+                <p className="text-amber-200 text-sm font-bold mb-1">
+                  {orphaned_lapse_links.length} Unmatched Lapse Link{orphaned_lapse_links.length > 1 ? 's' : ''}
+                </p>
+                <p className="text-amber-100/70 text-xs mb-3">
+                  These lapse links no longer match a journal entry. Attach one from an entry's edit form below, or
+                  delete the ones you don't need.
+                </p>
+                <ul className="space-y-2">
+                  {orphaned_lapse_links.map((link) => (
+                    <li key={link.id} className="flex items-center justify-between gap-3 text-xs">
+                      <span className="text-amber-100/90 truncate">
+                        &quot;{link.title}&quot; →{' '}
+                        <a
+                          href={link.lapse_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline hover:text-amber-50"
+                        >
+                          {link.lapse_url}
+                        </a>
+                      </span>
+                      <button
+                        onClick={() => deleteUnmatchedLapseLink(link.id)}
+                        className="text-amber-300/70 hover:text-amber-100 shrink-0 cursor-pointer uppercase tracking-[0.15em] font-bold"
+                      >
+                        Delete
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </section>
+          )}
+
           {showGitDevlog && (
             <section className="mb-12">
               <div className="flex items-center justify-between mb-6">
@@ -1038,7 +1253,7 @@ export default function ProjectsShow({
                       </button>
                     </div>
                   )}
-                  {can.update && project.repo_link && (
+                  {can.update && canLog && project.repo_link && (
                     <>
                       {editingBranch ? (
                         <form onSubmit={saveBranch} className="flex items-center gap-1">
@@ -1101,7 +1316,25 @@ export default function ProjectsShow({
                 </div>
               </div>
 
-              {!project.repo_link && can.update && (
+              {project.repo_link && project.journal_parse_failed && can.update && (
+                <div className="ghost-border bg-amber-950/30 border border-amber-700/40 p-4 mb-6 flex items-start gap-2">
+                  <span className="material-symbols-outlined text-amber-500 text-lg shrink-0 mt-0.5">warning</span>
+                  <div className="text-xs">
+                    <p className="text-amber-200 text-sm font-bold mb-1">Couldn't sync JOURNAL.md</p>
+                    <p className="text-amber-100/70">
+                      Forge couldn't find any journal entries to sync. This can happen if the repo link is invalid,{' '}
+                      <code className="text-amber-100">JOURNAL.md</code> is missing, or it doesn't follow the expected
+                      format. Check the{' '}
+                      <a href="/docs/design/journal-format" className="underline hover:text-amber-50">
+                        format guide
+                      </a>{' '}
+                      and re-sync.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!project.repo_link && can.update && canLog && (
                 <div className="ghost-border bg-[#1c1b1b] p-8 text-center mb-6">
                   <span className="material-symbols-outlined text-3xl text-stone-700 mb-3">link_off</span>
                   <p className="text-stone-400 text-sm mb-4">
@@ -1126,6 +1359,7 @@ export default function ProjectsShow({
                         Add a <code className="text-[#ffb595]">JOURNAL.md</code> to your repo and click "Sync
                         JOURNAL.md" above.
                       </p>
+                      <p className="text-stone-500 text-xs">If journals are missing, check the format guide.</p>
                       <a
                         href="/docs/design/journal-format"
                         className="text-[#ffb595] text-xs hover:underline mt-2 inline-block"
@@ -1160,7 +1394,20 @@ export default function ProjectsShow({
                           </div>
                         </div>
                       )}
-                      {(can.update || is_admin_view) && !entry.meets_requirements && (
+                      {entry.content_lost && (
+                        <div className="bg-red-900/40 border-2 border-red-600 rounded-none p-4 mb-4 flex items-start gap-3">
+                          <span className="material-symbols-outlined text-red-400 text-2xl shrink-0 mt-0.5">error</span>
+                          <div className="text-sm text-red-100">
+                            <p className="font-bold mb-2">Content vanished</p>
+                            <p className="text-red-100/90">
+                              The text of this entry was lost in a database incident on our side. Your title, date and
+                              logged hours are intact, and this won't count against you in review. If you still have
+                              what you wrote, you can edit the entry and paste it back.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                      {(can.update || is_admin_view) && !entry.content_lost && !entry.meets_requirements && (
                         <div className="bg-amber-900/40 border-2 border-amber-600 rounded-none p-4 mb-4 flex items-start gap-3">
                           <span className="material-symbols-outlined text-amber-400 text-2xl shrink-0 mt-0.5">
                             warning
@@ -1210,6 +1457,74 @@ export default function ProjectsShow({
                           {entry.content}
                         </Markdown>
                       </div>
+                      {editingLapseId === entry.id ? (
+                        <form
+                          onSubmit={(e) => submitEditLapse(e, entry.id)}
+                          className="mt-3 pt-3 border-t border-stone-800 space-y-2"
+                        >
+                          {orphaned_lapse_links.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 mb-1">
+                              {orphaned_lapse_links.map((link) => (
+                                <button
+                                  key={link.id}
+                                  type="button"
+                                  onClick={() => useUnmatchedLapseLink(link.id, entry.id)}
+                                  className="ghost-border bg-[#0e0e0e] hover:bg-[#2a2a2a] text-stone-400 hover:text-[#ffb595] px-2 py-1 text-[10px] uppercase tracking-[0.1em] cursor-pointer transition-colors"
+                                >
+                                  Use link from &quot;{link.title}&quot;
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <LapseUrlsInput
+                            value={lapseForm.data.lapse_urls}
+                            onChange={(urls) => lapseForm.setData('lapse_urls', urls)}
+                            inputClassName="bg-[#0e0e0e] border-none px-3 py-2 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-xs"
+                            placeholder="https://lapse.hackclub.com/timelapse"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="submit"
+                              disabled={lapseForm.processing}
+                              className="signature-smolder text-[#4c1a00] px-4 py-2 text-xs font-bold uppercase tracking-[0.15em] cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelEditLapse}
+                              className="text-stone-500 hover:text-stone-300 px-2 py-2 text-xs cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="mt-3 pt-3 border-t border-stone-800 flex items-center gap-3">
+                          {entry.lapse_urls.map((url, i) => (
+                            <a
+                              key={url}
+                              href={url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#ffb595] hover:text-[#ca5924] text-xs flex items-center gap-1"
+                            >
+                              <span className="material-symbols-outlined text-xs">videocam</span>
+                              Lapse{entry.lapse_urls.length > 1 ? ` ${i + 1}` : ''}
+                            </a>
+                          ))}
+                          {entry.can_edit && (
+                            <button
+                              onClick={() => startEditLapse(entry)}
+                              className="text-stone-600 hover:text-[#ffb595] transition-colors cursor-pointer text-xs flex items-center gap-1"
+                              aria-label="Edit lapse link"
+                            >
+                              <span className="material-symbols-outlined text-sm">edit</span>
+                              {entry.lapse_urls.length > 0 ? 'Edit Lapse Links' : 'Add Lapse Link'}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1271,7 +1586,7 @@ export default function ProjectsShow({
                       Export
                     </a>
                   )}
-                  {can.create_devlog && (
+                  {can.create_devlog && canLog && (
                     <button
                       onClick={() => setShowDevlogForm(!showDevlogForm)}
                       className="signature-smolder text-[#4c1a00] px-5 py-2 text-xs font-bold uppercase tracking-[0.15em] flex items-center gap-2 cursor-pointer"
@@ -1358,26 +1673,24 @@ export default function ProjectsShow({
                       className="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
                       placeholder="e.g. 3 hours"
                     />
+                    <TimeSpentHint value={devlogForm.data.time_spent} />
                   </div>
-                  {project.build_review && (
-                    <div>
-                      <label className="block text-xs font-bold uppercase tracking-[0.2em] text-stone-500 mb-2">
-                        Lapse Link{' '}
-                        <span className="text-[#ffb595] normal-case tracking-normal">(highly recommended)</span>
-                      </label>
-                      <input
-                        type="url"
-                        value={devlogForm.data.lapse_url}
-                        onChange={(e) => devlogForm.setData('lapse_url', e.target.value)}
-                        className="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
-                        placeholder="https://lapse.hackclub.com/timelapse/create"
-                      />
-                      <p className="text-xs text-stone-500 mt-1.5">
-                        A timelapse of your build helps reviewers verify hours faster — submissions without one are more
-                        likely to be returned.
-                      </p>
-                    </div>
-                  )}
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-[0.2em] text-stone-500 mb-2">
+                      Lapse Links{' '}
+                      <span className="text-[#ffb595] normal-case tracking-normal">(highly recommended)</span>
+                    </label>
+                    <LapseUrlsInput
+                      value={devlogForm.data.lapse_urls}
+                      onChange={(urls) => devlogForm.setData('lapse_urls', urls)}
+                      inputClassName="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
+                      placeholder="https://lapse.hackclub.com/timelapse/create"
+                    />
+                    <p className="text-xs text-stone-500 mt-1.5">
+                      A timelapse of your build helps reviewers verify hours faster — submissions without one are more
+                      likely to be returned.
+                    </p>
+                  </div>
                   <button
                     type="submit"
                     disabled={devlogForm.processing || devlogValidationErrors.length > 0}
@@ -1412,7 +1725,20 @@ export default function ProjectsShow({
                           </div>
                         </div>
                       )}
-                      {(can.update || is_admin_view) && !entry.meets_requirements && (
+                      {entry.content_lost && (
+                        <div className="bg-red-900/40 border-2 border-red-600 rounded-none p-4 mb-4 flex items-start gap-3">
+                          <span className="material-symbols-outlined text-red-400 text-2xl shrink-0 mt-0.5">error</span>
+                          <div className="text-sm text-red-100">
+                            <p className="font-bold mb-2">Content vanished</p>
+                            <p className="text-red-100/90">
+                              The text of this entry was lost in a database incident on our side. Your title, date and
+                              logged hours are intact, and this won't count against you in review. If you still have
+                              what you wrote, you can edit the entry and paste it back.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                      {(can.update || is_admin_view) && !entry.content_lost && !entry.meets_requirements && (
                         <div className="bg-amber-900/40 border-2 border-amber-600 rounded-none p-4 mb-4 flex items-start gap-3">
                           <span className="material-symbols-outlined text-amber-400 text-2xl shrink-0 mt-0.5">
                             warning
@@ -1504,22 +1830,34 @@ export default function ProjectsShow({
                               className="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
                               placeholder="e.g. 3 or 3 hours"
                             />
+                            <TimeSpentHint value={editDevlogForm.data.time_spent} />
                           </div>
-                          {project.build_review && (
-                            <div>
-                              <label className="block text-xs font-bold uppercase tracking-[0.2em] text-stone-500 mb-2">
-                                Lapse Link{' '}
-                                <span className="text-[#ffb595] normal-case tracking-normal">(highly recommended)</span>
-                              </label>
-                              <input
-                                type="url"
-                                value={editDevlogForm.data.lapse_url}
-                                onChange={(e) => editDevlogForm.setData('lapse_url', e.target.value)}
-                                className="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
-                                placeholder="https://lapse.hackclub.com/timelapse"
-                              />
-                            </div>
-                          )}
+                          <div>
+                            <label className="block text-xs font-bold uppercase tracking-[0.2em] text-stone-500 mb-2">
+                              Lapse Links{' '}
+                              <span className="text-[#ffb595] normal-case tracking-normal">(highly recommended)</span>
+                            </label>
+                            {orphaned_lapse_links.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 mb-2">
+                                {orphaned_lapse_links.map((link) => (
+                                  <button
+                                    key={link.id}
+                                    type="button"
+                                    onClick={() => useUnmatchedLapseLink(link.id, entry.id)}
+                                    className="ghost-border bg-[#0e0e0e] hover:bg-[#2a2a2a] text-stone-400 hover:text-[#ffb595] px-2 py-1 text-[10px] uppercase tracking-[0.1em] cursor-pointer transition-colors"
+                                  >
+                                    Use link from &quot;{link.title}&quot;
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            <LapseUrlsInput
+                              value={editDevlogForm.data.lapse_urls}
+                              onChange={(urls) => editDevlogForm.setData('lapse_urls', urls)}
+                              inputClassName="w-full bg-[#0e0e0e] border-none px-4 py-3 text-[#e5e2e1] focus:ring-1 focus:ring-[#ca5924]/30 placeholder:text-stone-600 text-sm"
+                              placeholder="https://lapse.hackclub.com/timelapse"
+                            />
+                          </div>
                           <div className="flex gap-2">
                             <button
                               type="submit"
@@ -1564,17 +1902,18 @@ export default function ProjectsShow({
                                     {entry.time_spent}
                                   </span>
                                 )}
-                                {entry.lapse_url && (
+                                {entry.lapse_urls.map((url, i) => (
                                   <a
-                                    href={entry.lapse_url}
+                                    key={url}
+                                    href={url}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="text-[#ffb595] hover:text-[#ca5924] text-xs flex items-center gap-1"
                                   >
                                     <span className="material-symbols-outlined text-xs">videocam</span>
-                                    Lapse
+                                    Lapse{entry.lapse_urls.length > 1 ? ` ${i + 1}` : ''}
                                   </a>
-                                )}
+                                ))}
                               </div>
                             </div>
                             {entry.can_edit && (
@@ -1721,7 +2060,7 @@ export default function ProjectsShow({
               Link Repository
             </button>
           )}
-          {can.update && hackatime_enabled && (
+          {canEditHackatime && hackatime_enabled && (
             <div className="ghost-border bg-[#1c1b1b] p-6">
               <div className="flex items-center gap-2 mb-3">
                 <span className="material-symbols-outlined text-[#ffb595] text-lg">schedule</span>
@@ -1755,6 +2094,18 @@ export default function ProjectsShow({
                 {project.payout.coins.toFixed(2)}
                 <span className="text-xl text-stone-500 ml-1">c</span>
               </p>
+              {stowedFactor > 0 && (
+                <p className="text-lg font-headline font-bold text-[#ffb595]/80 mt-1">
+                  +{(project.payout.coins * stowedFactor).toFixed(2)}c{' '}
+                  <span className="text-xs font-normal text-stone-400">{stowedLabel}</span>
+                </p>
+              )}
+              {stowedFromSubprojects && (
+                <p className="text-lg font-headline font-bold text-[#ffb595]/80 mt-1">
+                  +{stowedFromSubprojects.coins.toFixed(2)}c{' '}
+                  <span className="text-xs font-normal text-stone-400">{stowedFromSubprojectsLabel}</span>
+                </p>
+              )}
               <div className="mt-3 space-y-1 text-xs text-stone-500">
                 <p>
                   {project.payout.hours}h approved
@@ -1784,9 +2135,35 @@ export default function ProjectsShow({
                 {(totalHours * project.coin_rate).toFixed(2)}
                 <span className="text-xl text-stone-500 ml-1">c</span>
               </p>
+              {stowedFactor > 0 && (
+                <p className="text-lg font-headline font-bold text-[#ffb595]/80 mt-1">
+                  +{(totalHours * project.coin_rate * stowedFactor).toFixed(2)}c{' '}
+                  <span className="text-xs font-normal text-stone-400">{stowedLabel}</span>
+                </p>
+              )}
+              {stowedFromSubprojects && (
+                <p className="text-lg font-headline font-bold text-[#ffb595]/80 mt-1">
+                  +{stowedFromSubprojects.coins.toFixed(2)}c{' '}
+                  <span className="text-xs font-normal text-stone-400">{stowedFromSubprojectsLabel}</span>
+                </p>
+              )}
 
               <p className="text-stone-600 text-[10px] uppercase tracking-[0.15em] mt-3 leading-relaxed">
                 Please be warned, this is an estimate only! Your actual payout may change due to deflation/other factors
+              </p>
+            </div>
+          )}
+
+          {can.update && project.status === 'pitch_draft' && (
+            <div className="bg-stone-500/5 ghost-border p-8">
+              <div className="flex items-center gap-2 mb-3">
+                <span className="material-symbols-outlined text-stone-400 text-lg">edit_note</span>
+                <h4 className="text-xs font-bold uppercase tracking-[0.2em] text-stone-400 font-headline">
+                  Pitch Draft
+                </h4>
+              </div>
+              <p className="text-stone-400 text-sm">
+                Your pitch is still a draft. Edit your message in Slack, then hit Submit for Review when you're ready.
               </p>
             </div>
           )}
@@ -1894,6 +2271,15 @@ export default function ProjectsShow({
               </div>
               <p className="text-stone-400 text-sm">Your project has been approved and is being processed.</p>
             </div>
+          )}
+
+          {croppingCover && project.cover_image_url && (
+            <CoverImageCropper
+              src={project.cover_image_url}
+              busy={savingCrop}
+              onCancel={() => setCroppingCover(false)}
+              onCrop={cropCoverImage}
+            />
           )}
 
           {showSubmitWarning && (

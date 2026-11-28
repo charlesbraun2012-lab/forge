@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react'
+import { Link, router } from '@inertiajs/react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/admin/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/admin/ui/table'
 import { cn } from '@/components/admin/lib/cn'
@@ -32,6 +32,51 @@ interface HoursGoal {
   progression: GoalPoint[]
 }
 
+function GoalLineChart({ progression, target }: { progression: GoalPoint[]; target: number }) {
+  const width = 100
+  const height = 48
+  const n = progression.length
+  const points = progression.map((d, i) => ({
+    d,
+    x: n > 1 ? (i / (n - 1)) * width : width / 2,
+    y: height - Math.min(1, d.cumulative / target) * height,
+  }))
+  const line = points.map((p) => `${p.x},${p.y}`).join(' ')
+
+  return (
+    <div className="relative h-48">
+      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="w-full h-full overflow-visible">
+        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+          <line
+            key={f}
+            x1={0}
+            x2={width}
+            y1={height - f * height}
+            y2={height - f * height}
+            className="stroke-border"
+            strokeWidth={0.3}
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+        <polyline
+          points={line}
+          fill="none"
+          className="stroke-emerald-500"
+          strokeWidth={2}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          vectorEffect="non-scaling-stroke"
+        />
+        {points.map(({ d, x, y }) => (
+          <circle key={d.date} cx={x} cy={y} r={2.5} className="fill-emerald-500 opacity-0 hover:opacity-100">
+            <title>{`${d.label}: ${d.cumulative.toLocaleString()}h (${((d.cumulative / target) * 100).toFixed(1)}%)`}</title>
+          </circle>
+        ))}
+      </svg>
+    </div>
+  )
+}
+
 interface Summary {
   total_users: number
   active_in_range: number
@@ -44,6 +89,13 @@ interface Summary {
   avg_hours_per_person: number
   approved_hours_range: number
   pending_queue_hours: number
+}
+
+interface Submissions {
+  today: number
+  range_total: number
+  avg_per_day: number
+  unique_projects: number
 }
 
 interface Referrals {
@@ -83,6 +135,16 @@ interface CoinEconomy {
   }
 }
 
+interface TopCoinHolder {
+  id: number
+  display_name: string
+  avatar: string
+  balance: number
+  earned: number
+  adjusted: number
+  spent: number
+}
+
 interface ReferralEconomy {
   count: number
   per_unit: number
@@ -103,6 +165,7 @@ interface ShopEconomy {
   item_cost_usd: number
   margin_usd: number
   orders_count: number
+  frozen_cards_count: number
 }
 
 interface Budget {
@@ -204,12 +267,15 @@ export default function AdminMetricsIndex({
   summary,
   daily,
   daily_hours,
+  daily_submissions,
+  submissions,
   hours_goal,
   streak_buckets,
   referrals,
   payouts,
   tier_breakdown,
   coin_economy,
+  top_coin_holders,
   referral_economy,
   reel_economy,
   location_distribution,
@@ -221,12 +287,15 @@ export default function AdminMetricsIndex({
   summary: Summary
   daily: DailyPoint[]
   daily_hours: DailyHoursPoint[]
+  daily_submissions: DailyPoint[]
+  submissions: Submissions
   hours_goal: HoursGoal
   streak_buckets: Record<string, number>
   referrals: Referrals
   payouts: Payouts
   tier_breakdown: TierRow[]
   coin_economy: CoinEconomy
+  top_coin_holders: TopCoinHolder[]
   referral_economy: ReferralEconomy
   reel_economy: ReelEconomy
   location_distribution: LocationDistribution
@@ -236,6 +305,7 @@ export default function AdminMetricsIndex({
 }) {
   const max = Math.max(1, ...daily.map((d) => d.count))
   const maxHours = Math.max(1, ...daily_hours.map((d) => d.hours))
+  const maxSubmissions = Math.max(1, ...daily_submissions.map((d) => d.count))
   const ranges = [7, 30, 60, 90, 180]
   const bucketMax = Math.max(1, ...Object.values(streak_buckets))
   const rateMax = Math.max(1, ...tier_breakdown.map((t) => Math.max(t.base_rate, t.effective_rate)))
@@ -362,26 +432,7 @@ export default function AdminMetricsIndex({
             Cumulative hours logged over the last {range_days} days, scaled to the {hours_goal.target.toLocaleString()}h
             goal.
           </p>
-          <div className="flex items-end gap-1 h-48">
-            {hours_goal.progression.map((d) => {
-              const pct = Math.min(100, (d.cumulative / hours_goal.target) * 100)
-              return (
-                <div
-                  key={d.date}
-                  className="flex-1 h-full flex flex-col justify-end items-center group relative min-w-0"
-                  title={`${d.label}: ${d.cumulative.toLocaleString()}h (${((d.cumulative / hours_goal.target) * 100).toFixed(1)}%)`}
-                >
-                  <span className="invisible group-hover:visible absolute -top-6 text-[10px] font-mono bg-background border border-border rounded px-1 z-10 whitespace-nowrap">
-                    {d.cumulative.toLocaleString()}h
-                  </span>
-                  <div
-                    className="w-full rounded-t-sm bg-emerald-500/60 group-hover:bg-emerald-500 transition-colors min-h-[1px]"
-                    style={{ height: `${pct}%` }}
-                  />
-                </div>
-              )
-            })}
-          </div>
+          <GoalLineChart progression={hours_goal.progression} target={hours_goal.target} />
           <div className="flex justify-between text-[10px] text-muted-foreground mt-2 font-mono">
             <span>{hours_goal.progression[0]?.label}</span>
             <span>{hours_goal.progression[hours_goal.progression.length - 1]?.label}</span>
@@ -417,6 +468,49 @@ export default function AdminMetricsIndex({
           <div className="flex justify-between text-[10px] text-muted-foreground mt-2 font-mono">
             <span>{daily[0]?.label}</span>
             <span>{daily[daily.length - 1]?.label}</span>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Projects submitted — last {range_days} days</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
+            <Stat label="Submitted today" value={submissions.today} hint="sent to the review queue" accent />
+            <Stat label={`Submitted in ${range_days}d`} value={submissions.range_total} hint="includes resubmissions" />
+            <Stat label="Avg/day" value={submissions.avg_per_day} hint={`mean across ${range_days} days`} />
+            <Stat
+              label="Distinct projects"
+              value={submissions.unique_projects}
+              hint={`unique projects submitted in ${range_days}d`}
+            />
+          </div>
+
+          <div className="flex items-end gap-1 h-48">
+            {daily_submissions.map((d) => {
+              const pct = (d.count / maxSubmissions) * 100
+              return (
+                <div
+                  key={d.date}
+                  className="flex-1 h-full flex flex-col justify-end items-center group relative min-w-0"
+                  title={`${d.label}: ${d.count}`}
+                >
+                  <span className="invisible group-hover:visible absolute -top-6 text-[10px] font-mono bg-background border border-border rounded px-1 z-10 whitespace-nowrap">
+                    {d.count}
+                  </span>
+                  <div
+                    className="w-full rounded-t-sm bg-amber-500/70 group-hover:bg-amber-500 transition-colors min-h-[1px]"
+                    style={{ height: `${pct}%` }}
+                  />
+                </div>
+              )
+            })}
+          </div>
+          <div className="flex justify-between text-[10px] text-muted-foreground mt-2 font-mono">
+            <span>{daily_submissions[0]?.label}</span>
+            <span>{daily_submissions[daily_submissions.length - 1]?.label}</span>
           </div>
         </CardContent>
       </Card>
@@ -500,7 +594,7 @@ export default function AdminMetricsIndex({
 
       <div className="space-y-2">
         <h2 className="text-sm font-semibold tracking-wide uppercase text-muted-foreground">Shop economy — all time</h2>
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <Stat
             label="Shop margin"
             value={`$${shop_economy.margin_usd}`}
@@ -513,6 +607,7 @@ export default function AdminMetricsIndex({
             hint={`${shop_economy.orders_count} fulfilled · $1/coin`}
           />
           <Stat label="Item cost (ours)" value={`$${shop_economy.item_cost_usd}`} hint="what those items cost us" />
+          <Stat label="Frozen cards" value={shop_economy.frozen_cards_count} hint="HCB cards frozen on ban" />
         </div>
       </div>
 
@@ -602,6 +697,56 @@ export default function AdminMetricsIndex({
             {coin_economy.in_accounts.adjustments} adjustments − {coin_economy.in_accounts.spent} spent (pending orders
             included).
           </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Top coin holders</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <p className="text-xs text-muted-foreground mb-3">
+            The {top_coin_holders.length} highest current balances (earned + adjustments − spent, pending orders
+            included).
+          </p>
+          {top_coin_holders.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No balances yet.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-12">#</TableHead>
+                  <TableHead>Builder</TableHead>
+                  <TableHead className="text-right">Balance</TableHead>
+                  <TableHead className="text-right">Earned</TableHead>
+                  <TableHead className="text-right">Adjustments</TableHead>
+                  <TableHead className="text-right">Spent</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {top_coin_holders.map((holder, i) => (
+                  <TableRow key={holder.id}>
+                    <TableCell className="text-muted-foreground font-mono tabular-nums">{i + 1}</TableCell>
+                    <TableCell>
+                      <Link
+                        href={`/admin/users/${holder.id}`}
+                        className="flex items-center gap-2 hover:underline min-w-0"
+                      >
+                        <img src={holder.avatar} alt="" className="size-6 rounded-full shrink-0" />
+                        <span className="truncate">{holder.display_name}</span>
+                      </Link>
+                    </TableCell>
+                    <TableCell className="text-right font-semibold tabular-nums">
+                      {holder.balance.toLocaleString()}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{holder.earned.toLocaleString()}</TableCell>
+                    <TableCell className="text-right tabular-nums">{holder.adjusted.toLocaleString()}</TableCell>
+                    <TableCell className="text-right tabular-nums">{holder.spent.toLocaleString()}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
         </CardContent>
       </Card>
 

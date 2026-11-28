@@ -1,13 +1,23 @@
 class Admin::ApplicationController < ApplicationController
+  include NdaGate
+
   before_action :require_staff!
+  before_action :require_nda!
 
   inertia_share admin_stats: -> { admin_stats_payload }
   inertia_share admin_permissions: -> { admin_permissions_payload }
+  inertia_share nda_bypassed: -> { current_user&.nda_bypass? && !nda_signed? }
 
   private
 
   def require_staff!
     raise ActionController::RoutingError, "Not Found" unless current_user&.staff?
+  end
+
+  def require_nda!
+    return if nda_cleared?
+
+    render inertia: "Admin/NdaGate", props: { nda_url: "https://nda.hackclub.com/" }
   end
 
   def require_admin!
@@ -19,6 +29,8 @@ class Admin::ApplicationController < ApplicationController
   end
 
   def admin_stats_payload
+    return {} unless nda_cleared?
+
     Rails.cache.fetch("admin/sidebar_stats", expires_in: 1.minute) do
       tier_counts = Project.kept.where(status: :pending).group(Arel.sql(Project::REVIEW_TIER_SQL)).count
       {
@@ -31,6 +43,7 @@ class Admin::ApplicationController < ApplicationController
         pending_reviews_tier_4: tier_counts["tier_4"].to_i,
         pending_requirements_checks: Project.kept.where(status: :pending).requirements_unchecked.count,
         flagged_projects: Project.kept.flagged_for_review.count,
+        spork_queue: SporkCheck.queued.count,
         projects: Project.kept.count,
         users: User.kept.count,
         pending_orders: Order.pending.count,
@@ -58,11 +71,15 @@ class Admin::ApplicationController < ApplicationController
       ships: user.has_permission?("ships"),
       feature_flags: user.has_permission?("feature_flags"),
       audit_log: user.has_permission?("audit_log"),
+      metrics: user.has_permission?("metrics"),
       jobs: user.has_permission?("jobs"),
       third_party: user.has_permission?("third_party"),
       support: user.has_permission?("support"),
       orders: user.has_permission?("orders"),
-      referrals: user.has_permission?("referrals")
+      grant_merges: user.has_permission?("grant_merges") || user.has_permission?("orders"),
+      referrals: user.has_permission?("referrals"),
+      nda: user.has_permission?("nda"),
+      contractor: user.has_permission?("contractor")
     }
   end
 end

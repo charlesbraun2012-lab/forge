@@ -40,12 +40,16 @@ const permissionLabels: Record<string, string> = {
   ships: 'Build Reviews',
   feature_flags: 'Feature Flags',
   audit_log: 'Audit Log',
+  metrics: 'Metrics',
   jobs: 'Jobs',
   third_party: '3rd Party',
   support: 'Support Tickets',
   hackatime: 'Hackatime',
+  nda: 'NDA',
   orders: 'Orders',
+  grant_merges: 'Grant Merger',
   referrals: 'Referrals',
+  contractor: 'Contractor',
   superadmin: 'Superadmin',
 }
 
@@ -142,7 +146,7 @@ export default function AdminUsersShow({
   coins: CoinSummary
   coin_adjustments: CoinAdjustment[]
   hackatime: HackatimeInfo | null
-  can: { destroy: boolean; restore: boolean; impersonate: boolean }
+  can: { destroy: boolean; restore: boolean; adjust_coins: boolean; impersonate: boolean; nda_bypass: boolean }
   available_roles: string[]
   available_permissions: string[]
   available_regions: Record<string, string>
@@ -653,42 +657,46 @@ export default function AdminUsersShow({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-            <Input
-              type="number"
-              step="0.01"
-              value={coinAmount}
-              onChange={(e) => setCoinAmount(e.target.value)}
-              placeholder="Amount (+ or -)"
-            />
-            <Input
-              type="text"
-              value={coinReason}
-              onChange={(e) => setCoinReason(e.target.value)}
-              placeholder="Reason"
-              className="md:col-span-2"
-            />
-          </div>
-          <Button
-            onClick={() => {
-              const amt = parseFloat(coinAmount)
-              if (!amt || !coinReason.trim()) return
-              router.post(
-                `/admin/users/${user.id}/adjust_coins`,
-                { amount: amt, reason: coinReason },
-                {
-                  onSuccess: () => {
-                    setCoinAmount('')
-                    setCoinReason('')
-                  },
-                },
-              )
-            }}
-            disabled={!coinAmount || !coinReason.trim()}
-            size="sm"
-          >
-            Apply Adjustment
-          </Button>
+          {can.adjust_coins && (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <Input
+                  type="number"
+                  step="0.01"
+                  value={coinAmount}
+                  onChange={(e) => setCoinAmount(e.target.value)}
+                  placeholder="Amount (+ or -)"
+                />
+                <Input
+                  type="text"
+                  value={coinReason}
+                  onChange={(e) => setCoinReason(e.target.value)}
+                  placeholder="Reason"
+                  className="md:col-span-2"
+                />
+              </div>
+              <Button
+                onClick={() => {
+                  const amt = parseFloat(coinAmount)
+                  if (!amt || !coinReason.trim()) return
+                  router.post(
+                    `/admin/users/${user.id}/adjust_coins`,
+                    { amount: amt, reason: coinReason },
+                    {
+                      onSuccess: () => {
+                        setCoinAmount('')
+                        setCoinReason('')
+                      },
+                    },
+                  )
+                }}
+                disabled={!coinAmount || !coinReason.trim()}
+                size="sm"
+              >
+                Apply Adjustment
+              </Button>
+            </>
+          )}
 
           <Separator />
 
@@ -733,6 +741,29 @@ export default function AdminUsersShow({
               />
             </button>
           </div>
+
+          {can.nda_bypass && (
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium">NDA bypass</p>
+                <p className="text-xs text-muted-foreground">Allow admin access without a verified NDA.</p>
+              </div>
+              <button
+                onClick={() => router.post(`/admin/users/${user.id}/toggle_nda_bypass`)}
+                className={cn(
+                  'relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer shrink-0',
+                  user.nda_bypass ? 'bg-primary' : 'bg-muted',
+                )}
+              >
+                <span
+                  className={cn(
+                    'inline-block h-4 w-4 transform rounded-full bg-background transition-transform shadow',
+                    user.nda_bypass ? 'translate-x-6' : 'translate-x-1',
+                  )}
+                />
+              </button>
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">

@@ -65,7 +65,7 @@ Examples:
 
 ## Streaks
 
-Streaks are applied as a multiplier to your usual payout when submitting. To increase a streak, journal at least once per day!
+Streaks are applied as a multiplier to your usual payout when submitting. To increase a streak, journal at least 1 hour per day!
 
 | Days | Streak Multiplier|
 | --- | --- |

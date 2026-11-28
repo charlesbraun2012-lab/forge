@@ -4,7 +4,7 @@
 
 # The Tier and Streak System
 
-Forge projects are funded based on both the time you spent on it, as well as the quality of the project. Bonuses are applied if you maintain streaks by actively journalling every day!
+Forge projects are funded based on both the time you spent on it, as well as the quality of the project. Bonuses are applied if you maintain streaks by actively journalling 1 hour every day!
 
 ## Tiers
 
